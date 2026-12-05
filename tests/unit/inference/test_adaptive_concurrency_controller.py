@@ -375,6 +375,53 @@ async def test_warmup_on_low_error_rate(mock_time):
 
 
 @pytest.mark.asyncio
+async def test_recovers_from_backoff_with_low_residual_errors(mock_time):
+    """A low, non-zero error rate within the recovery band exits backoff."""
+    config = create_config(
+        min_concurrency=1,
+        max_concurrency=50,
+        concurrency_step=5,
+        error_threshold=0.5,
+        recovery_threshold=0.1,
+        min_window_size=10,
+        min_update_time=0.1,
+    )
+    controller = AdaptiveConcurrencyController(
+        config, politeness_policy=_DEFAULT_POLITENESS_POLICY
+    )
+    await controller._update_concurrency(40)
+
+    # Drive a high error rate to force backoff.
+    for _ in range(10):
+        await controller.record_error()
+    mock_time.time.return_value = 1.0
+    controller._last_adjustment_time = 0
+    await controller._try_adjust_concurrency()
+    assert controller._in_backoff
+
+    # Residual error rate of 1/20 = 5% sits within the recovery band (<= 10%).
+    required = controller._consecutive_good_windows_required_for_recovery
+    elapsed = 1.0
+    for _ in range(required):
+        for _ in range(19):
+            await controller.record_success()
+        await controller.record_error()
+        elapsed += 1.0
+        mock_time.time.return_value = elapsed
+        controller._last_adjustment_time = elapsed - 1.0
+        await controller._try_adjust_concurrency()
+
+    assert not controller._in_backoff
+
+
+def test_default_recovery_threshold_allows_recovery():
+    """The default recovery threshold is positive and below ``error_threshold``."""
+    params = AdaptiveConcurrencyParams()
+    assert params.recovery_threshold > 0.0
+    assert params.recovery_threshold < params.error_threshold
+
+
+@pytest.mark.asyncio
 async def test_warmup_max_concurrency_limit(mock_time):
     """Test that warmup doesn't exceed max concurrency."""
     config = create_config(
@@ -913,6 +960,25 @@ async def test_context_manager_with_exception():
 
 
 @pytest.mark.asyncio
+async def test_context_manager_releases_on_the_running_loop():
+    """Test context manager exit releases without a helper thread and event loop."""
+    config = create_config()
+    controller = AdaptiveConcurrencyController(
+        config, politeness_policy=_DEFAULT_POLITENESS_POLICY
+    )
+    initial_capacity = controller._semaphore._current_capacity
+
+    with patch(
+        "oumi.inference.adaptive_semaphore.safe_asyncio_run",
+        side_effect=AssertionError("released through safe_asyncio_run"),
+    ):
+        async with controller:
+            assert controller._semaphore._current_capacity == initial_capacity - 1
+
+    assert controller._semaphore._current_capacity == initial_capacity
+
+
+@pytest.mark.asyncio
 async def test_outcomes_deque_max_size():
     """Test that outcomes deque respects maximum size limit."""
     config = create_config()
@@ -1078,3 +1144,29 @@ def test_consecutive_windows_constants():
 
     assert controller._consecutive_good_windows_required_for_recovery == 2
     assert controller._consecutive_error_windows_for_additional_backoff == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_acquire_returns_the_permit():
+    config = create_config(
+        min_concurrency=1,
+        max_concurrency=2,
+        initial_concurrency_factor=0,
+        min_window_size=1,
+    )
+    controller = AdaptiveConcurrencyController(config, politeness_policy=0)
+    await controller.record_success()
+
+    # acquire() takes the permit, then waits on the outcome lock to adjust
+    # concurrency; it is cancelled during that wait.
+    async with controller._outcome_lock:
+        task = asyncio.create_task(controller.acquire())
+        await asyncio.sleep(0.05)
+        assert controller._semaphore._current_capacity == 0
+        task.cancel()
+        await asyncio.sleep(0)
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert controller._semaphore._current_capacity == 1
+    await asyncio.wait_for(controller.acquire(), timeout=5)

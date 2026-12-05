@@ -11,7 +11,7 @@ Possible contributions include:
 * Documentation and code readability improvements
 * Code review of pull requests
 * Tutorials, blog posts, talks, and social media posts that promote Oumi
-* Community participation in [issues](https://github.com/oumi-ai/oumi/issues), [Discord](https://discord.gg/oumi), and [X](https://x.com/Oumi_PBC) to share knowledge and help each other.
+* Community participation in [issues](https://github.com/oumi-ai/oumi/issues), [Discord](https://discord.gg/oumi), and [X](https://x.com/Oumi_ai) to share knowledge and help each other.
 
 If you want to contribute but you are short of ideas or have any questions, reach out (<contact@oumi.ai>) and we can help.
 
@@ -75,14 +75,14 @@ To run pre-commit hooks manually, run `pre-commit run --all-files`
 
 ## Code Style & Typing
 
-See the [Oumi Style Guide](style_guide.md) for guidelines on how to structure, and format your code.
+See the [Oumi Style Guide](STYLE_GUIDE.md) for guidelines on how to structure, and format your code.
 
 ## Copyright & License Headers
 
 To maintain proper copyright and license notices, please include the header at the top of each source code file.
 
 ```python
-# Copyright 2025 - Oumi
+# Copyright 2026 - Oumi
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.

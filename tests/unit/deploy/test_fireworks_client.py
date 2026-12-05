@@ -19,7 +19,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
 
 from oumi.deploy.base_client import (
@@ -41,9 +40,9 @@ from oumi.deploy.fireworks_client import (
     FIREWORKS_ACCELERATORS,
     FireworksDeploymentClient,
     FireworksInvalidModelIdError,
+    _strip_version_suffix,
     _validate_fireworks_model_id,
 )
-from oumi.deploy.utils import raise_api_error
 
 
 class TestFireworksStateMap:
@@ -66,6 +65,10 @@ class TestFireworksStateMap:
         )
         assert (
             FW_STATE_TO_ENDPOINT[GatewayDeploymentState.READY] == EndpointState.RUNNING
+        )
+        assert (
+            FW_STATE_TO_ENDPOINT[GatewayDeploymentState.PARTIAL_READY]
+            == EndpointState.STARTING
         )
         assert (
             FW_STATE_TO_ENDPOINT[GatewayDeploymentState.DELETING]
@@ -263,6 +266,57 @@ class TestFireworksDeploymentClient:
             assert call_args[1].get("params", {}) == {}
 
     @pytest.mark.asyncio
+    async def test_create_endpoint_by_shape_omits_accelerator(self):
+        """deployment_shape set → sends deploymentShape, not acceleratorType/Count."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "name": "accounts/test-account/deployments/deploy-123",
+            "baseModel": "model-456",
+            "state": "CREATING",
+            "acceleratorType": "NVIDIA_H200_141GB",
+            "acceleratorCount": 1,
+        }
+
+        with patch.object(
+            client._client, "post", new_callable=AsyncMock, return_value=mock_response
+        ) as mock_post:
+            await client.create_endpoint(
+                model_id="model-456",
+                hardware=None,
+                autoscaling=AutoscalingConfig(min_replicas=1, max_replicas=2),
+                deployment_shape="accounts/fireworks/deploymentShapes/rft-qwen3-8b",
+            )
+
+            payload = mock_post.call_args[1]["json"]
+            assert payload["deploymentShape"] == (
+                "accounts/fireworks/deploymentShapes/rft-qwen3-8b"
+            )
+            # Shape carries the hardware; raw accelerator fields must be absent.
+            assert "acceleratorType" not in payload
+            assert "acceleratorCount" not in payload
+
+    @pytest.mark.asyncio
+    async def test_create_endpoint_requires_exactly_one_of_hardware_or_shape(self):
+        """Passing both, or neither, raises instead of silently picking one."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+        autoscaling = AutoscalingConfig(min_replicas=1, max_replicas=1)
+
+        with pytest.raises(ValueError, match="exactly one"):
+            await client.create_endpoint(
+                model_id="m", hardware=None, autoscaling=autoscaling
+            )
+        with pytest.raises(ValueError, match="exactly one"):
+            await client.create_endpoint(
+                model_id="m",
+                hardware=HardwareConfig(accelerator="nvidia_a100_80gb", count=1),
+                autoscaling=autoscaling,
+                deployment_shape="accounts/fireworks/deploymentShapes/rft-qwen3-8b",
+            )
+
+    @pytest.mark.asyncio
     async def test_create_endpoint_with_endpoint_id(self):
         """Test create_endpoint passes caller-supplied deploymentId as query param."""
         client = FireworksDeploymentClient(api_key="test", account_id="test-account")
@@ -298,6 +352,95 @@ class TestFireworksDeploymentClient:
             assert payload["baseModel"] == "model-456"
 
     @pytest.mark.asyncio
+    async def test_create_endpoint_omits_autoscaling_policy_without_idle_fields(
+        self,
+    ):
+        """Idle windows unset → request omits autoscalingPolicy entirely."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "name": "accounts/test-account/deployments/deploy-123",
+            "baseModel": "model-456",
+            "state": "CREATING",
+            "acceleratorType": "NVIDIA_A100_80GB",
+            "acceleratorCount": 1,
+        }
+
+        with patch.object(
+            client._client, "post", new_callable=AsyncMock, return_value=mock_response
+        ) as mock_post:
+            await client.create_endpoint(
+                model_id="model-456",
+                hardware=HardwareConfig(accelerator="nvidia_a100_80gb", count=1),
+                autoscaling=AutoscalingConfig(min_replicas=1, max_replicas=1),
+            )
+
+            payload = mock_post.call_args[1]["json"]
+            assert "autoscalingPolicy" not in payload
+
+    @pytest.mark.asyncio
+    async def test_create_endpoint_sends_idle_windows(self):
+        """Idle-window kwargs serialize as ``"{n}s"`` under autoscalingPolicy."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "name": "accounts/test-account/deployments/deploy-123",
+            "baseModel": "model-456",
+            "state": "CREATING",
+            "acceleratorType": "NVIDIA_A100_80GB",
+            "acceleratorCount": 1,
+        }
+
+        with patch.object(
+            client._client, "post", new_callable=AsyncMock, return_value=mock_response
+        ) as mock_post:
+            await client.create_endpoint(
+                model_id="model-456",
+                hardware=HardwareConfig(accelerator="nvidia_a100_80gb", count=1),
+                autoscaling=AutoscalingConfig(min_replicas=0, max_replicas=1),
+                scale_down_window_seconds=600,
+                scale_to_zero_window_seconds=900,
+            )
+
+            payload = mock_post.call_args[1]["json"]
+            assert payload["autoscalingPolicy"] == {
+                "scaleDownWindow": "600s",
+                "scaleToZeroWindow": "900s",
+            }
+
+    @pytest.mark.asyncio
+    async def test_create_endpoint_sends_only_scale_down_window(self):
+        """Only one idle window set → only that key appears in the payload."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "name": "accounts/test-account/deployments/deploy-123",
+            "baseModel": "model-456",
+            "state": "CREATING",
+            "acceleratorType": "NVIDIA_A100_80GB",
+            "acceleratorCount": 1,
+        }
+
+        with patch.object(
+            client._client, "post", new_callable=AsyncMock, return_value=mock_response
+        ) as mock_post:
+            await client.create_endpoint(
+                model_id="model-456",
+                hardware=HardwareConfig(accelerator="nvidia_a100_80gb", count=1),
+                autoscaling=AutoscalingConfig(min_replicas=1, max_replicas=1),
+                scale_down_window_seconds=600,
+            )
+
+            payload = mock_post.call_args[1]["json"]
+            assert payload["autoscalingPolicy"] == {"scaleDownWindow": "600s"}
+
+    @pytest.mark.asyncio
     async def test_get_endpoint(self):
         """Test get_endpoint fetches and parses correctly."""
         client = FireworksDeploymentClient(api_key="test", account_id="test-account")
@@ -320,6 +463,33 @@ class TestFireworksDeploymentClient:
             assert "/deployments/deploy-123" in mock_get.call_args[0][0]
             assert result.endpoint_id == "deploy-123"
             assert result.state == EndpointState.RUNNING
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fireworks_state", "expected_state"),
+        [
+            ("PARTIAL_READY", EndpointState.STARTING),
+            ("SOME_FUTURE_STATE", EndpointState.PENDING),
+        ],
+    )
+    async def test_get_endpoint_non_ready_states(self, fireworks_state, expected_state):
+        """PARTIAL_READY keeps polling; a state the enum lacks parses as PENDING."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "name": "accounts/test-account/deployments/deploy-123",
+            "baseModel": "model-456",
+            "state": fireworks_state,
+        }
+
+        with patch.object(
+            client._client, "get", new_callable=AsyncMock, return_value=mock_response
+        ):
+            result = await client.get_endpoint("deploy-123")
+
+        assert result.state == expected_state
 
     @pytest.mark.asyncio
     async def test_delete_endpoint(self):
@@ -409,6 +579,136 @@ class TestFireworksDeploymentClient:
             assert hw.count == 1
 
     @pytest.mark.asyncio
+    async def test_list_deployment_shapes_filters_invalid_and_paginates(self):
+        """Shapes missing required fields are dropped; pages walk to completion."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        page_one = MagicMock()
+        page_one.is_success = True
+        page_one.json.return_value = {
+            "deploymentShapeVersions": [
+                {
+                    "latestValidated": True,
+                    "snapshot": {
+                        "baseModel": "accounts/fireworks/models/qwen3-8b",
+                        "acceleratorType": "NVIDIA_H200_141GB",
+                        "acceleratorCount": 1,
+                    },
+                },
+                # Skipped: snapshot missing accelerator fields.
+                {
+                    "latestValidated": True,
+                    "snapshot": {
+                        "baseModel": "accounts/fireworks/models/qwen3-8b",
+                    },
+                },
+            ],
+            "nextPageToken": "next",
+            "totalSize": 3,
+        }
+        page_two = MagicMock()
+        page_two.is_success = True
+        page_two.json.return_value = {
+            "deploymentShapeVersions": [
+                {
+                    "latestValidated": True,
+                    "snapshot": {
+                        "baseModel": (
+                            "accounts/fireworks/models/llama-v3p1-8b-instruct"
+                        ),
+                        "acceleratorType": "NVIDIA_H100_80GB",
+                        "acceleratorCount": 1,
+                    },
+                },
+            ],
+            "nextPageToken": "",
+        }
+
+        with patch.object(
+            client._client,
+            "get",
+            new_callable=AsyncMock,
+            side_effect=[page_one, page_two],
+        ) as mock_get:
+            shapes = await client.list_deployment_shapes()
+
+            assert mock_get.call_count == 2
+            # Second call carries the page token from the first response.
+            assert mock_get.call_args_list[1].kwargs["params"]["pageToken"] == "next"
+            assert mock_get.call_args_list[0].kwargs["params"]["filter"] == (
+                "latest_validated=true"
+            )
+
+        assert len(shapes) == 2
+        assert shapes[0].base_model == "accounts/fireworks/models/qwen3-8b"
+        assert shapes[0].accelerator_type == "NVIDIA_H200_141GB"
+        assert shapes[0].accelerator_count == 1
+        assert shapes[1].base_model == (
+            "accounts/fireworks/models/llama-v3p1-8b-instruct"
+        )
+        assert shapes[1].accelerator_type == "NVIDIA_H100_80GB"
+
+    @pytest.mark.asyncio
+    async def test_list_deployment_shapes_populates_resource_path_stripping_version(
+        self,
+    ):
+        """``resource_path`` is the family path with the version suffix stripped."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "deploymentShapeVersions": [
+                {
+                    "name": (
+                        "accounts/fireworks/deploymentShapes/rft-qwen3-8b/versions/v123"
+                    ),
+                    "latestValidated": True,
+                    "snapshot": {
+                        "baseModel": "accounts/fireworks/models/qwen3-8b",
+                        "acceleratorType": "NVIDIA_H200_141GB",
+                        "acceleratorCount": 1,
+                    },
+                },
+            ],
+            "nextPageToken": "",
+        }
+
+        with patch.object(
+            client._client, "get", new_callable=AsyncMock, return_value=mock_response
+        ):
+            shapes = await client.list_deployment_shapes()
+
+        assert len(shapes) == 1
+        assert shapes[0].resource_path == (
+            "accounts/fireworks/deploymentShapes/rft-qwen3-8b"
+        )
+
+    @pytest.mark.asyncio
+    async def test_list_deployment_shapes_scopes_filter_to_base_model(self):
+        """A base_model argument is added as a snapshot.base_model AND clause."""
+        client = FireworksDeploymentClient(api_key="test", account_id="test-account")
+
+        mock_response = MagicMock()
+        mock_response.is_success = True
+        mock_response.json.return_value = {
+            "deploymentShapeVersions": [],
+            "nextPageToken": "",
+        }
+
+        with patch.object(
+            client._client, "get", new_callable=AsyncMock, return_value=mock_response
+        ) as mock_get:
+            await client.list_deployment_shapes(
+                base_model="accounts/fireworks/models/qwen3-8b"
+            )
+
+            assert mock_get.call_args.kwargs["params"]["filter"] == (
+                'snapshot.base_model="accounts/fireworks/models/qwen3-8b" AND '
+                "latest_validated=true"
+            )
+
+    @pytest.mark.asyncio
     async def test_start_endpoint_not_supported(self):
         """Fireworks does not support start_endpoint; raises NotImplementedError."""
         client = FireworksDeploymentClient(api_key="test", account_id="test-account")
@@ -427,6 +727,30 @@ class TestFireworksDeploymentClient:
         client = FireworksDeploymentClient(api_key="test", account_id="test-account")
         headers = client._get_inference_auth_headers()
         assert headers == {"Authorization": "Bearer test"}
+
+
+class TestStripVersionSuffix:
+    """Tests for _strip_version_suffix."""
+
+    @pytest.mark.parametrize(
+        "name, expected",
+        [
+            # Versioned path -> family path.
+            (
+                "accounts/fireworks/deploymentShapes/rft-qwen3-8b/versions/v123",
+                "accounts/fireworks/deploymentShapes/rft-qwen3-8b",
+            ),
+            # Already a family path -> unchanged.
+            (
+                "accounts/fireworks/deploymentShapes/rft-qwen3-8b",
+                "accounts/fireworks/deploymentShapes/rft-qwen3-8b",
+            ),
+            # Missing name -> None.
+            (None, None),
+        ],
+    )
+    def test_strip_version_suffix(self, name, expected):
+        assert _strip_version_suffix(name) == expected
 
 
 class TestValidateFireworksModelId:
@@ -463,56 +787,6 @@ class TestValidateFireworksModelId:
     def test_starts_with_digit(self):
         with pytest.raises(FireworksInvalidModelIdError, match="begin with a digit"):
             _validate_fireworks_model_id("1-model")
-
-
-class TestRaiseApiError:
-    """Tests for raise_api_error (shared helper in utils)."""
-
-    @staticmethod
-    def _make_response(
-        status_code: int, json_body: dict | None = None, text: str = ""
-    ) -> MagicMock:
-        resp = MagicMock(spec=httpx.Response)
-        resp.status_code = status_code
-        resp.text = text
-        if json_body is not None:
-            resp.json.return_value = json_body
-        else:
-            resp.json.side_effect = Exception("no json")
-        req = MagicMock()
-        req.method = "POST"
-        req.url = "https://api.fireworks.ai/v1/test"
-        req.content = b'{"key": "value"}'
-        resp.request = req
-        return resp
-
-    def test_extracts_nested_error_message(self):
-        resp = self._make_response(
-            400, {"error": {"message": "bad request", "code": "INVALID_ARGUMENT"}}
-        )
-        with pytest.raises(ValueError, match="bad request"):
-            raise_api_error(resp, "create model")
-
-    def test_extracts_top_level_message(self):
-        resp = self._make_response(404, {"message": "not found"})
-        with pytest.raises(ValueError, match="not found"):
-            raise_api_error(resp, "get model")
-
-    def test_falls_back_to_text(self):
-        resp = self._make_response(500, json_body=None, text="internal server error")
-        with pytest.raises(ValueError, match="internal server error"):
-            raise_api_error(resp, "delete model")
-
-    def test_does_not_include_request_body(self):
-        resp = self._make_response(400, {"message": "bad"})
-        with pytest.raises(ValueError) as exc_info:
-            raise_api_error(resp, "test")
-        assert "request body" not in str(exc_info.value)
-
-    def test_includes_http_status_and_method(self):
-        resp = self._make_response(409, {"message": "conflict"})
-        with pytest.raises(ValueError, match=r"HTTP 409.*POST"):
-            raise_api_error(resp, "create")
 
 
 class TestCheckModelSourceSupported:
@@ -737,6 +1011,80 @@ class TestCollectFileInventory:
         assert len(inventory) == 4
 
 
+class TestGetModel:
+    """Tests for ``FireworksDeploymentClient.get_model``."""
+
+    @staticmethod
+    def _make_client() -> FireworksDeploymentClient:
+        return FireworksDeploymentClient(api_key="test-key", account_id="test-account")
+
+    @pytest.mark.asyncio
+    async def test_get_model_returns_parsed_model(self):
+        """200 response is parsed into a GatewayModel."""
+        client = self._make_client()
+        response = MagicMock()
+        response.status_code = 200
+        response.is_error = False
+        response.is_success = True
+        response.json.return_value = {
+            "name": "accounts/test-account/models/my-model",
+            "state": "READY",
+            "kind": "HF_PEFT_ADDON",
+        }
+        with patch.object(client._client, "get", new=AsyncMock(return_value=response)):
+            model = await client.get_model("my-model")
+        assert model is not None
+        assert model.name == "accounts/test-account/models/my-model"
+        assert model.kind is not None and model.kind.value == "HF_PEFT_ADDON"
+
+    @pytest.mark.asyncio
+    async def test_get_model_returns_none_on_404(self):
+        """404 yields None (model does not exist), not an exception."""
+        client = self._make_client()
+        response = MagicMock()
+        response.status_code = 404
+        response.is_error = True
+        response.is_success = False
+        with patch.object(client._client, "get", new=AsyncMock(return_value=response)):
+            assert await client.get_model("missing-model") is None
+
+
+class TestCreateModelResourceConflict:
+    """409 → FireworksConflictError."""
+
+    @staticmethod
+    def _make_client() -> FireworksDeploymentClient:
+        return FireworksDeploymentClient(api_key="test-key", account_id="test-account")
+
+    @pytest.mark.asyncio
+    async def test_create_model_resource_409_raises_typed(self):
+        from oumi.deploy.errors import DeployApiError
+        from oumi.deploy.fireworks_errors import FireworksConflictError
+
+        client = self._make_client()
+        response = MagicMock()
+        response.status_code = 409
+        response.is_error = True
+        response.is_success = False
+        response.text = "model already exists"
+        response.request = MagicMock(
+            url="https://api.fireworks.ai/v1/accounts/test-account/models"
+        )
+
+        with patch.object(client._client, "post", new=AsyncMock(return_value=response)):
+            with pytest.raises(FireworksConflictError) as exc_info:
+                await client._create_model_resource(
+                    "my-model",
+                    ModelType.FULL,
+                    None,
+                    None,
+                    huggingface_files=["config.json"],
+                )
+        assert exc_info.value.status_code == 409
+        # Existing ``except DeployApiError`` handlers must still catch this.
+        assert isinstance(exc_info.value, DeployApiError)
+
+
 class TestUploadModelFromInventory:
     """Tests for upload_model_with_resolver and _upload_model_files_with_resolver."""
 
@@ -813,6 +1161,84 @@ class TestUploadModelFromInventory:
             )
 
     @pytest.mark.asyncio
+    async def test_upload_model_with_resolver_adapter_happy_path(self, tmp_path):
+        """ADAPTER upload forwards kwargs and delegates to _create_model_resource."""
+        client = self._make_client()
+
+        fake_file = tmp_path / "adapter_config.json"
+        fake_file.write_text("{}")
+
+        file_inventory = {"adapter_config.json": 2, "adapter_model.safetensors": 100}
+        captured_create_kwargs: dict = {}
+
+        async def mock_create(
+            model_id, model_type, base_model, *args, **kwargs
+        ) -> dict:
+            captured_create_kwargs.update(
+                {
+                    "model_id": model_id,
+                    "model_type": model_type,
+                    "base_model": base_model,
+                    "adapter_config": kwargs.get("adapter_config"),
+                }
+            )
+            return {"modelId": model_id}
+
+        async def noop(*args, **kwargs) -> None:
+            return None
+
+        @asynccontextmanager
+        async def mock_resolver(filename: str):
+            yield fake_file
+
+        with (
+            patch.object(client, "_verify_base_model_exists", side_effect=noop),
+            patch.object(client, "_create_model_resource", side_effect=mock_create),
+            patch.object(client, "_upload_model_files_with_resolver", side_effect=noop),
+            patch.object(client, "_wait_and_validate", side_effect=noop),
+        ):
+            result = await client.upload_model_with_resolver(
+                model_name="my-adapter",
+                file_inventory=file_inventory,
+                file_resolver=mock_resolver,
+                model_type=ModelType.ADAPTER,
+                base_model="accounts/fireworks/models/llama-v3p1-8b-instruct",
+                adapter_config={"r": 16, "target_modules": ["q_proj"]},
+            )
+
+        assert captured_create_kwargs["model_type"] == ModelType.ADAPTER
+        assert (
+            captured_create_kwargs["base_model"]
+            == "accounts/fireworks/models/llama-v3p1-8b-instruct"
+        )
+        assert captured_create_kwargs["adapter_config"] == {
+            "r": 16,
+            "target_modules": ["q_proj"],
+        }
+        assert result.provider_model_id == "accounts/test-account/models/my-adapter"
+
+    @pytest.mark.asyncio
+    async def test_upload_model_with_resolver_adapter_requires_base_model(
+        self, tmp_path
+    ):
+        """ADAPTER upload without base_model raises before any network call."""
+        client = self._make_client()
+
+        @asynccontextmanager
+        async def mock_resolver(filename: str):
+            yield tmp_path / filename
+
+        with pytest.raises(ValueError, match="base_model"):
+            await client.upload_model_with_resolver(
+                model_name="my-adapter",
+                file_inventory={"adapter_config.json": 2},
+                file_resolver=mock_resolver,
+                model_type=ModelType.ADAPTER,
+                base_model=None,
+                adapter_config={"target_modules": ["q_proj"]},
+            )
+
+    @pytest.mark.asyncio
     async def test_upload_model_files_with_resolver_calls_resolver_per_file(
         self, tmp_path
     ):
@@ -869,3 +1295,64 @@ class TestUploadModelFromInventory:
         assert sorted(resolved) == ["config.json", "model.safetensors"]
         # Upload must be called for each resolved file
         assert len(uploaded) == 2
+
+    @pytest.mark.asyncio
+    async def test_adapter_upload_does_not_error_on_missing_config_json(
+        self, tmp_path, caplog
+    ):
+        """Adapter uploads ship adapter_config.json, never config.json; the
+        absence of config.json must not be logged as an error (would page)."""
+        client = self._make_client()
+        file_inventory = {"adapter_config.json": 10, "adapter_model.safetensors": 200}
+
+        @asynccontextmanager
+        async def noop_resolver(filename: str):
+            yield tmp_path / filename
+
+        with (
+            patch.object(
+                client,
+                "_get_signed_urls_ordered",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            caplog.at_level("INFO", logger="oumi.deploy.fireworks_client"),
+        ):
+            await client._upload_model_files_with_resolver(
+                model_id="my-adapter",
+                file_sizes=file_inventory,
+                file_resolver=noop_resolver,
+                progress_callback=None,
+                model_type=ModelType.ADAPTER,
+            )
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+        assert any("adapter_config.json found" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_full_upload_errors_on_missing_config_json(self, tmp_path, caplog):
+        """Full-model uploads still log an error when config.json is absent."""
+        client = self._make_client()
+        file_inventory = {"model.safetensors": 200}
+
+        @asynccontextmanager
+        async def noop_resolver(filename: str):
+            yield tmp_path / filename
+
+        with (
+            patch.object(
+                client,
+                "_get_signed_urls_ordered",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            caplog.at_level("INFO", logger="oumi.deploy.fireworks_client"),
+        ):
+            await client._upload_model_files_with_resolver(
+                model_id="my-model",
+                file_sizes=file_inventory,
+                file_resolver=noop_resolver,
+                progress_callback=None,
+                model_type=ModelType.FULL,
+            )
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert any("config.json NOT found" in r.message for r in errors)

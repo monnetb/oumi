@@ -59,6 +59,9 @@ The configurations are organized into different categories:
     - :class:`~oumi.core.configs.judge_config.JudgeConfig`
     - :class:`~oumi.core.configs.params.judge_params.JudgeOutputType`
     - :class:`~oumi.core.configs.params.judge_params.JudgeResponseFormat`
+    - :class:`~oumi.core.configs.params.rubric_judge_params.JudgeAggregation`
+    - :class:`~oumi.core.configs.params.rubric_judge_params.JudgeCriterion`
+    - :class:`~oumi.core.configs.params.rubric_judge_params.RubricJudgeParams`
 
 Example:
     >>> from oumi.core.configs import ModelParams, TrainingConfig, TrainingParams
@@ -83,6 +86,7 @@ from oumi.core.configs.analyze_config import (
 )
 from oumi.core.configs.async_evaluation_config import AsyncEvaluationConfig
 from oumi.core.configs.base_config import BaseConfig
+from oumi.core.configs.environment_config import EnvironmentConfig
 from oumi.core.configs.evaluation_config import EvaluationConfig
 from oumi.core.configs.inference_config import InferenceConfig
 from oumi.core.configs.inference_engine_type import InferenceEngineType
@@ -94,6 +98,7 @@ from oumi.core.configs.params.data_params import (
     DatasetSplit,
     DatasetSplitParams,
     MixtureStrategy,
+    TrainTarget,
 )
 from oumi.core.configs.params.evaluation_params import (
     EvaluationBackend,
@@ -122,8 +127,15 @@ from oumi.core.configs.params.peft_params import (
 )
 from oumi.core.configs.params.profiler_params import ProfilerParams
 from oumi.core.configs.params.remote_params import RemoteParams
+from oumi.core.configs.params.rubric_judge_params import (
+    JudgeAggregation,
+    JudgeCriterion,
+    RubricJudgeParams,
+)
 from oumi.core.configs.params.synthesis_params import (
-    AttributeCombination,
+    DatasetSource as DatasetSourceParam,
+)
+from oumi.core.configs.params.synthesis_params import (
     DocumentSegmentationParams,
     DocumentSource,
     ExampleSource,
@@ -140,9 +152,6 @@ from oumi.core.configs.params.synthesis_params import (
     TransformationType,
     TransformedAttribute,
 )
-from oumi.core.configs.params.synthesis_params import (
-    DatasetSource as DatasetSourceParam,
-)
 from oumi.core.configs.params.telemetry_params import TelemetryParams
 from oumi.core.configs.params.training_params import (
     MixedPrecisionDtype,
@@ -158,6 +167,7 @@ from oumi.core.configs.quantization_config import QuantizationConfig
 from oumi.core.configs.synthesis_config import SynthesisConfig
 from oumi.core.configs.training_config import TrainingConfig
 from oumi.core.configs.tuning_config import TuningConfig
+from oumi.exceptions import OumiConfigError
 
 __all__ = [
     "AsyncEvaluationConfig",
@@ -175,6 +185,7 @@ __all__ = [
     "EvaluationConfig",
     "EvaluationBackend",
     "EvaluationConfig",
+    "EnvironmentConfig",
     "EvaluationTaskParams",
     "FSDPParams",
     "GenerationParams",
@@ -184,17 +195,22 @@ __all__ = [
     "InferenceEngineType",
     "JobConfig",
     "JobResources",
+    "JudgeAggregation",
     "JudgeConfig",
+    "JudgeCriterion",
     "JudgeOutputType",
     "JudgeResponseFormat",
     "LMHarnessTaskParams",
     "LoraWeightInitialization",
     "MixedPrecisionDtype",
+    "TrainTarget",
     "MixtureStrategy",
     "ModelParams",
+    "OumiConfigError",
     "PeftParams",
     "PeftSaveMode",
     "ProfilerParams",
+    "RubricJudgeParams",
     "QuantizationConfig",
     "RemoteParams",
     "SchedulerType",
@@ -209,7 +225,6 @@ __all__ = [
     "TunerType",
     "TuningConfig",
     "TuningParams",
-    "AttributeCombination",
     "DatasetSourceParam",
     "DocumentSegmentationParams",
     "DocumentSource",

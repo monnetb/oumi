@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -309,7 +309,9 @@ def build_huggingface_model(
     # Both functions instantiate a model from the config, but the main difference is
     # `load_pretrained_weights` also loads the weights, and `from_config` initializes
     # the weights from scratch based on the params in the config and the model class.
-    transformers_model_class = _get_transformers_model_class(hf_config)
+    transformers_model_class = _get_transformers_model_class(
+        hf_config, text_only=model_params.text_only
+    )
     # Pass in the parsed torch dtype, else pass in the stringified version (which
     # currently can only be "auto").
     torch_dtype = model_params.torch_dtype or model_params.torch_dtype_str
@@ -341,13 +343,46 @@ def build_huggingface_model(
 
     # Load pretrained PEFT adapters
     if model_params.adapter_model:
-        logger.info(f"Loading PEFT adapter from: {model_params.adapter_model} ...")
-        model = PeftModel.from_pretrained(model, model_params.adapter_model)
+        model = _apply_pretrained_adapter(model, model_params)
 
     return model
 
 
-def _get_transformers_model_class(config):
+def _apply_pretrained_adapter(model, model_params: ModelParams):
+    # The caller guards adapter_model; assert narrows it to `str`.
+    assert model_params.adapter_model is not None
+    logger.info(f"Loading PEFT adapter from: {model_params.adapter_model} ...")
+    peft_model = PeftModel.from_pretrained(
+        model,
+        model_params.adapter_model,
+        is_trainable=model_params.adapter_trainable,
+    )
+    if model_params.adapter_trainable:
+        # from_pretrained only warns on missing adapter keys, which would silently
+        # train a fresh adapter. load_adapter returns them, so check explicitly.
+        load_result = peft_model.load_adapter(
+            model_params.adapter_model,
+            adapter_name="default",
+            is_trainable=True,
+        )
+        missing = [k for k in load_result.missing_keys if "lora_" in k]
+        if missing:
+            raise ValueError(
+                f"Adapter at {model_params.adapter_model} does not match the "
+                f"model: {len(missing)} LoRA weights missing, e.g. {missing[0]}"
+            )
+    return peft_model
+
+
+def _get_transformers_model_class(config, *, text_only: bool = False):
+    if text_only:
+        # Load a dual-mode checkpoint's text backbone; skip the vision tower.
+        logger.info(
+            "text_only=True: using transformers.AutoModelForCausalLM to load the "
+            "language backbone only."
+        )
+        return transformers.AutoModelForCausalLM
+
     llm_info = get_all_models_map().get(config.model_type, None)
 
     if llm_info is not None:
@@ -365,11 +400,21 @@ def _get_transformers_model_class(config):
 
 
 def is_image_text_llm_using_model_name(
-    model_name: str, trust_remote_code: bool
+    model_name: str,
+    trust_remote_code: bool,
+    revision: str | None = None,
+    *,
+    text_only: bool = False,
 ) -> bool:
-    """Determines whether the model is a basic image+text LLM."""
+    """Determines whether the model is a basic image+text LLM.
+
+    When ``text_only`` is True the model is treated as a language model regardless
+    of its registry entry (used to load a dual-mode checkpoint's text backbone).
+    """
+    if text_only:
+        return False
     model_config = find_internal_model_config_using_model_name(
-        model_name, trust_remote_code=trust_remote_code
+        model_name, trust_remote_code=trust_remote_code, revision=revision
     )
     return model_config is not None and model_config.visual_config is not None
 
@@ -377,7 +422,10 @@ def is_image_text_llm_using_model_name(
 def is_image_text_llm(model_params: ModelParams) -> bool:
     """Determines whether the model is a basic image+text LLM."""
     return is_image_text_llm_using_model_name(
-        model_params.model_name, model_params.trust_remote_code
+        model_params.model_name,
+        model_params.trust_remote_code,
+        revision=model_params.model_revision,
+        text_only=model_params.text_only,
     )
 
 
@@ -411,10 +459,13 @@ def build_tokenizer(
         find_internal_model_config_using_model_name(
             model_name=tokenizer_name,
             trust_remote_code=model_params.trust_remote_code,
+            revision=model_params.model_revision,
         )
     )
 
     tokenizer_kwargs = {**model_params.tokenizer_kwargs}
+    # `revision` may already be pinned via tokenizer_kwargs; don't pass it twice.
+    tokenizer_kwargs.setdefault("revision", model_params.model_revision)
     if internal_config is not None:
         if (
             "padding_side" not in tokenizer_kwargs
@@ -503,7 +554,25 @@ def build_tokenizer(
     if template_name:
         tokenizer.chat_template = build_chat_template(template_name=template_name)
 
+    if model_params.chat_template_kwargs:
+        _render_chat_templates_with(tokenizer, model_params.chat_template_kwargs)
+
     return tokenizer
+
+
+def _render_chat_templates_with(tokenizer, template_kwargs: dict[str, Any]) -> None:
+    """Makes the tokenizer render every chat template with these arguments.
+
+    Arguments passed to a call take precedence. Training datasets and collators then
+    render conversations the way inference does, e.g. with reasoning turned off.
+    """
+    defaults = dict(template_kwargs)
+    apply_chat_template = tokenizer.apply_chat_template
+
+    def apply_with_defaults(*args, **kwargs):
+        return apply_chat_template(*args, **{**defaults, **kwargs})
+
+    tokenizer.apply_chat_template = apply_with_defaults
 
 
 def build_peft_model(

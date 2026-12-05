@@ -178,7 +178,7 @@ vLLM will automatically:
 **Resources**
 
 - [vLLM Documentation](https://vllm.readthedocs.io/en/latest/)
-- [vLLM LoRA Support](https://docs.vllm.ai/en/latest/models/lora.html)
+- [vLLM LoRA Support](https://docs.vllm.ai/en/latest/features/lora.html)
 
 ### LlamaCPP Engine
 
@@ -340,7 +340,7 @@ When using `adapter_model` in the client, the adapter path/name will be used as 
 
 - The vLLM server must be started with `--enable-lora` flag to support LoRA adapters
 - Multiple LoRA adapters can be served simultaneously from a single server using `--lora-modules`
-- Check [vLLM LoRA documentation](https://docs.vllm.ai/en/latest/models/lora.html) for advanced configurations
+- Check [vLLM LoRA documentation](https://docs.vllm.ai/en/latest/features/lora.html) for advanced configurations
 
 ### Remote SGLang
 
@@ -411,6 +411,17 @@ The Anthropic models available via this API as of late Jan'2025 are listed below
 | Claude 3.0 Opus                       | claude-3-opus-latest      |
 | Claude 3.0 Sonnet                     | claude-3-sonnet-20240229  |
 | Claude 3.0 Haiku                      | claude-3-haiku-20240307   |
+
+**Prompt Caching**
+
+The Anthropic engine enables [prompt caching](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching) automatically by setting `cache_control: ephemeral` on every request. Anthropic caches content up to the last cacheable block, so repeated prefixes (system prompts, long context, multi-turn conversations) re-use the cache and reduce latency and cost.
+
+When caching is active, the per-response usage metadata includes two extra fields:
+
+- `cached_tokens` — tokens served from the prompt cache (populated from Anthropic's `cache_read_input_tokens`).
+- `cache_creation_tokens` — tokens written to the cache on this request (populated from `cache_creation_input_tokens`).
+
+These are exposed on each `Message`'s `usage` metadata alongside `prompt_tokens`, `completion_tokens`, and `total_tokens`. See [Token Usage Tracking](#token-usage-tracking) for accumulating usage across a run.
 
 **Resources**
 
@@ -555,6 +566,38 @@ engine = TogetherInferenceEngine(
 
 The models available via this API can be found at [together.ai](https://www.together.ai/).
 
+**Cache Token Reporting**
+
+The Together engine extracts `cached_tokens` from Together's usage response (a flat field in the `usage` object) and surfaces it on each `Message`'s `usage` metadata. This is useful when comparing cache hit rates across providers — see [Token Usage Tracking](#token-usage-tracking).
+
+### Cerebras
+
+[Cerebras](https://cerebras.ai) offers an extreme-low-latency inference platform backed by wafer-scale hardware. It exposes an OpenAI-compatible chat completions API.
+
+Set the `CEREBRAS_API_KEY` environment variable (get a key from [cloud.cerebras.ai](https://cloud.cerebras.ai/)).
+
+**Basic Usage**
+
+```{testcode}
+from oumi.inference import CerebrasInferenceEngine
+from oumi.core.configs import ModelParams, RemoteParams
+
+engine = CerebrasInferenceEngine(
+    model_params=ModelParams(
+        model_name="llama3.1-8b"
+    )
+)
+```
+
+**Supported Models**
+
+The models available via this API can be found at [inference-docs.cerebras.ai/models](https://inference-docs.cerebras.ai/models).
+
+**Resources**
+
+- [Cerebras Inference Documentation](https://inference-docs.cerebras.ai/)
+- [Available Models](https://inference-docs.cerebras.ai/models)
+
 ### DeepSeek
 
 [DeepSeek](https://deepseek.com) allows to access the DeepSeek models (Chat, Code, and Reasoning) through the DeepSeek AI Platform.
@@ -641,6 +684,41 @@ For a full list of available models, visit [openrouter.ai/models](https://openro
 
 - [OpenRouter Documentation](https://openrouter.ai/docs)
 - [Available Models](https://openrouter.ai/models)
+
+### HuggingFace Inference Providers
+
+[HuggingFace Inference Providers](https://huggingface.co/docs/inference-providers/index) offers serverless, OpenAI-compatible access to hundreds of open models hosted by HuggingFace and partner providers (Together AI, Fireworks, SambaNova, Cerebras, and more) through a single endpoint.
+
+Set the `HF_TOKEN` environment variable to a HuggingFace token with the *Make calls to Inference Providers* permission.
+
+**Basic Usage**
+
+```{testcode}
+from oumi.inference import HuggingFaceRouterInferenceEngine
+from oumi.core.configs import ModelParams
+
+engine = HuggingFaceRouterInferenceEngine(
+    model_params=ModelParams(
+        model_name="meta-llama/Llama-3.1-8B-Instruct"
+    )
+)
+```
+
+**Provider Selection**
+
+The HF router parses an optional provider/policy suffix off the model name server-side, so just include it on `model_name`:
+
+| Model Name                                        | Behavior                                                  |
+|---------------------------------------------------|-----------------------------------------------------------|
+| `meta-llama/Llama-3.1-8B-Instruct`                | Auto-route (equivalent to `:fastest`)                     |
+| `meta-llama/Llama-3.1-8B-Instruct:cheapest`       | Lowest price per output token                             |
+| `meta-llama/Llama-3.1-8B-Instruct:preferred`      | Follows your preference order in HF Inference settings    |
+| `meta-llama/Llama-3.1-8B-Instruct:together`       | Pin to Together AI (or any partner provider name)         |
+
+**Resources**
+
+- [Inference Providers Documentation](https://huggingface.co/docs/inference-providers/index)
+- [Available Models](https://huggingface.co/models?inference_provider=all)
 
 ### SambaNova
 
@@ -772,26 +850,143 @@ if status.status.value == "completed":
     results = engine.get_batch_results(batch_id, conversations)
 ```
 
+### Cancelling a Batch Job
+
+Submitted batches can be cancelled before they complete. This is useful if you submitted by mistake, want to change parameters, or realise partial results are enough.
+
+```python
+batch_info = engine.cancel_batch(batch_id)
+print(f"Status: {batch_info.status}")  # typically "cancelling" or "cancelled"
+```
+
+`cancel_batch` returns a `BatchInfo` with the updated status. Cancelling does not delete requests that have already been processed — you can still retrieve partial results (see below).
+
+### Partial Batch Results
+
+When a batch fails, is cancelled, or finishes with some errored rows, you can still recover the successfully completed conversations using `get_batch_results_partial`:
+
+```python
+partial = engine.get_batch_results_partial(batch_id, conversations)
+print(f"Completed: {len(partial.conversations)}")
+print(f"Failed: {len(partial.failures)}")
+
+for failure in partial.failures:
+    print(f"Row {failure.index}: {failure.error}")
+```
+
+This returns a `BatchResult` containing successful conversations and a structured list of failures (with per-row error details), rather than raising on the first error. Combined with the partial-retry support in `RemoteInferenceEngine`, this lets you re-submit only the failed rows instead of re-running the whole batch.
+
+## Partial-Failure Online Inference
+
+By default, `infer()` raises if any conversation fails after exhausting its retries, losing the rest of the call. `infer_partial()` instead tolerates per-row failures: it returns an `InferenceResult` pairing each successful conversation with its original input index and reporting failures separately, so you can keep the successes and decide which rows to re-submit.
+
+```python
+result = engine.infer_partial(conversations, inference_config)
+
+for index, conversation in result.successful:
+    print(f"Row {index}: {conversation.last_message().content}")
+
+for index in result.failed_indices:
+    detail = result.failures[index]
+    print(f"Row {index} failed ({detail.error_type}): {detail.error_message}")
+
+# Re-submit only the rows worth retrying.
+retry_rows = [
+    conversations[i]
+    for i in result.failed_indices
+    if result.failures[i].is_retryable
+]
+```
+
+Each failure carries a `FailureDetail` with the error message, the HTTP status code of the final attempt (if applicable), an `error_type` category, and an `is_retryable` flag. A retryable failure has already consumed the engine's internal retries (`RemoteParams.max_retries`); `is_retryable=True` means a fresh submission could plausibly succeed (e.g. a 429 or timeout), while `is_retryable=False` marks deterministic failures (e.g. a 400/422 or a missing API key) that would fail again.
+
+Remote engines (everything derived from `RemoteInferenceEngine`, including OpenRouter, OpenAI, Anthropic, etc.) isolate failures per row: one conversation exhausting its retries does not affect the others. Local engines (vLLM, native, LlamaCPP) fall back to all-or-nothing behavior, crediting any conversations already checkpointed to the scratch file as successes.
+
+Row-level failures never raise — even configuration errors such as a missing API key are reported as per-row failures with `error_type="config"` and `is_retryable=False`, so check `result.has_failures` rather than relying on exceptions. Invalid call shapes (duplicate conversation IDs, or providing both `input` and `input_path`) still raise.
+
+Successful conversations are checkpointed to the scratch file as they complete. When the result has failures, the scratch file is retained, so calling `infer_partial()` again with the identical input and config resumes from the completed conversations instead of re-running them. If `output_path` is set, only successful conversations are written.
+
+### Progress Reporting
+
+For long runs polled by another process (e.g. a job wrapper on a remote cluster), set a progress path and `infer_partial()` will periodically write an atomic JSON snapshot of its counters:
+
+```python
+result = engine.infer_partial(
+    conversations,
+    inference_config,
+    progress_path="/tmp/progress.json",  # or InferenceConfig.progress_path
+)
+```
+
+The file contains:
+
+```json
+{"total": 1000, "completed": 412, "failed": 3, "updated_at": "2026-06-10T18:02:11.512345+00:00"}
+```
+
+The run is complete when `completed + failed == total`. Writes are atomic (a poller never sees partial JSON) and throttled to about one per second; conversations resumed from the scratch file are counted as completed in the first snapshot. The `progress_path` argument takes precedence over `InferenceConfig.progress_path`. A progress file that cannot be written is logged and ignored — it never fails the inference call.
+
+### Listing Available Models
+
+Every `InferenceEngine` exposes a `list_models()` method that returns the model IDs usable with that engine:
+
+```python
+from oumi.inference import OpenAIInferenceEngine
+from oumi.core.configs import ModelParams
+
+engine = OpenAIInferenceEngine(
+    model_params=ModelParams(model_name="gpt-4o-mini")
+)
+
+# Chat-capable models only (default)
+print(engine.list_models())
+
+# Include non-chat models (e.g. embeddings, moderation)
+print(engine.list_models(chat_only=False))
+```
+
+For remote engines that expose a `/models` endpoint (OpenAI, Vertex AI, Bedrock, Parasail, Fireworks, and any OpenAI-compatible engine), this queries the provider's API for the live model list. For engines that do not expose a listing API, `list_models()` falls back to returning just the model the engine was initialised with.
+
+### Token Usage Tracking
+
+All remote inference engines attach per-message usage metadata to the returned `Conversation`s when the provider reports it. Each final assistant `Message` carries a `usage` dict with:
+
+- `prompt_tokens`, `completion_tokens`, `total_tokens` — standard OpenAI-style accounting.
+- `cached_tokens` — prompt tokens served from a provider-side cache (populated for OpenAI, Anthropic, and Together today).
+- `cache_creation_tokens` — tokens *written* to the cache on this request (Anthropic only).
+
+```python
+results = engine.infer(conversations)
+for conv in results:
+    usage = conv.messages[-1].usage or {}
+    print(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+          usage.get("cached_tokens"))
+```
+
+Higher-level components that call inference internally — `BaseJudge`, `AttributeSynthesizer`, and the batch inference flows — accumulate the per-response usage into a run-level total so you can report aggregate cost without re-walking every conversation. See the relevant component docs for their aggregate accessors.
+
 ### Supported Engines
 
 The following table shows which engines support batch inference:
 
-| Engine | Batch Support | Notes |
-|--------|---------------|-------|
-| OpenAI | ✅ Supported | OpenAI Batch API |
-| Parasail | ✅ Supported | OpenAI-compatible Batch API |
-| Anthropic | 🔜 Coming soon | Message Batches API |
-| Together | 🔜 Coming soon | Together Batch API |
-| Fireworks | 🔜 Coming soon | Fireworks Batch API |
-| DeepSeek | ❌ Not supported | |
-| Gemini | ❌ Not supported | |
-| Vertex AI | ❌ Not supported | |
-| Bedrock | ❌ Not supported | |
-| Lambda | ❌ Not supported | |
-| SambaNova | ❌ Not supported | |
-| OpenRouter | ❌ Not supported | |
-| Remote vLLM | ❌ Not supported | |
-| SGLang | ❌ Not supported | |
+| Engine     | Batch Support     | Notes                              |
+|------------|-------------------|------------------------------------|
+| OpenAI     | ✅ Supported      | OpenAI Batch API                   |
+| Parasail   | ✅ Supported      | OpenAI-compatible Batch API        |
+| Anthropic  | ✅ Supported      | Message Batches API                |
+| Together   | ✅ Supported      | Together Batch API                 |
+| Fireworks  | ✅ Supported      | Fireworks Batch API                |
+| Cerebras   | ❌ Not supported  |                                    |
+| DeepSeek   | ❌ Not supported  |                                    |
+| Gemini     | ❌ Not supported  |                                    |
+| Vertex AI  | ❌ Not supported  |                                    |
+| Bedrock    | ❌ Not supported  |                                    |
+| SambaNova  | ❌ Not supported  |                                    |
+| OpenRouter | ❌ Not supported  |                                    |
+| Remote vLLM| ❌ Not supported  |                                    |
+| SGLang     | ❌ Not supported  |                                    |
+
+Engines that support batch also support `cancel_batch` and `get_batch_results_partial`.
 
 ## See Also
 

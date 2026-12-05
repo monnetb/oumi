@@ -97,7 +97,12 @@ class AdaptiveConcurrencyController:
     async def acquire(self):
         """Acquire a permit, then try to adjust concurrency before returning."""
         await self._semaphore.acquire()
-        await self._try_adjust_concurrency()
+        try:
+            await self._try_adjust_concurrency()
+        except BaseException:
+            # The permit is already ours; return it, or a cancelled task keeps it.
+            await self._semaphore._release_async()
+            raise
 
     def release(self):
         """Release a permit."""
@@ -110,7 +115,9 @@ class AdaptiveConcurrencyController:
 
     async def __aexit__(self, exc_type, exc, tb):
         """Exit the context manager."""
-        self.release()
+        # self.release() would block the event loop; the semaphore's async exit
+        # releases on this loop instead.
+        await self._semaphore.__aexit__(exc_type, exc, tb)
 
     def _get_initial_concurrency(self) -> int:
         """Get the initial concurrency."""

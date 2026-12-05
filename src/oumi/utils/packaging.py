@@ -223,6 +223,20 @@ def is_transformers_v5() -> bool:
 
 
 @lru_cache(maxsize=1)
+def is_transformers_v5_23_or_later() -> bool:
+    """Checks if transformers version is 5.23.0 or later.
+
+    5.23 iterates apply_chat_template input as message mappings, so a
+    pydantic Conversation must be converted to message dicts first.
+    """
+    try:
+        transformers_version = importlib.metadata.version("transformers")
+        return version.parse(transformers_version) >= version.parse("5.23.0")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+@lru_cache(maxsize=1)
 def is_trl_v0_29_or_later() -> bool:
     """Checks if TRL version is 0.29.0 or later."""
     try:
@@ -265,6 +279,7 @@ def is_vllm_v0_12_or_later() -> bool:
     """Checks if vLLM version is 0.12.0 or later.
 
     In vLLM v0.12, several APIs were changed:
+
     - GuidedDecodingParams was removed (replaced by StructuredOutputsParams in v0.11)
     - The SamplingParams 'guided_decoding' kwarg was removed
       (replaced by 'structured_outputs' in v0.11)
@@ -295,11 +310,40 @@ def is_verl_v0_7_or_later() -> bool:
 
 
 @lru_cache(maxsize=1)
+def is_verl_v0_8_or_later() -> bool:
+    """Checks if verl version is 0.8.0 or later.
+
+    Verl v0.8 includes the FSDP2 named-buffer broadcast fix and removes the
+    legacy worker implementation.
+    """
+    try:
+        verl_version = importlib.metadata.version("verl")
+        return version.parse(verl_version) >= version.parse("0.8.0")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+@lru_cache(maxsize=1)
 def is_trl_v0_28_or_later() -> bool:
     """Check if the installed TRL version is v0.28 or later."""
     try:
         trl_version = importlib.metadata.version("trl")
         return version.parse(trl_version) >= version.parse("0.28.0")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+@lru_cache(maxsize=1)
+def is_trl_v1_5_or_later() -> bool:
+    """Check if the installed TRL version is v1.5 or later.
+
+    trl 1.5 renamed the ``teacher_model_init_kwargs`` dtype key from
+    ``torch_dtype`` to ``dtype`` in GOLDTrainer and dropped the back-compat
+    alias, so the correct key to emit depends on the installed version.
+    """
+    try:
+        trl_version = importlib.metadata.version("trl")
+        return version.parse(trl_version) >= version.parse("1.5.0")
     except importlib.metadata.PackageNotFoundError:
         return False
 
