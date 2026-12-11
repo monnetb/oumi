@@ -11,6 +11,8 @@ This directory contains example configurations for different data synthesis use 
 5. [Domain-specific QA](#5-domain-specific-qa-domain_qa_synthyaml) - Generate domain-focused training data
 6. [Dynamic Few-Shot Sampling](#6-dynamic-few-shot-sampling-dynamic_few_shot_synthyaml) - Randomly sample examples for diversity
 7. [Multi-turn Conversation Synthesis](#7-multi-turn-conversation-synthesis-multiturn_conversation_synthyaml) - Generate dynamic, variable-length conversations
+8. [Library Tool-Use Synthesis](#8-library-tool-use-synthesis-library_tool_use_synthyaml) - Generate tool-using assistant conversations against a lookup environment
+9. [Web Search Tool-Use Synthesis](#9-web-search-tool-use-synthesis-web_search_synthyaml) - Generate tool-using assistant conversations backed by a live HTTP search endpoint
 
 ### 1. Question-Answer Generation (`question_answer_synth.yaml`)
 
@@ -333,10 +335,10 @@ oumi synth -c configs/examples/synthesis/dynamic_few_shot_synth.yaml
 
 **Purpose**: Generate dynamic, variable-length multi-turn conversations using `multiturn_attributes` with conversation planning and role-based turn generation.
 
-**What it does**: Creates realistic customer support conversations where the system first plans the conversation flow, then generates each turn sequentially with full conversation context. Unlike the chained approach in `conversation_synth.yaml`, this produces variable-length conversations (4-12 turns) with natural back-and-forth dialogue.
+**What it does**: Creates realistic customer support conversations where the system first plans the conversation flow, then generates each turn sequentially with full conversation context. Unlike the chained approach in `conversation_synth.yaml`, this produces variable-length conversations (2-6 rounds, i.e. 4-12 messages) with natural back-and-forth dialogue.
 
 **Key features**:
-- **Multi-turn conversation generation** with variable length (4-12 turns per conversation)
+- **Multi-turn conversation generation** with variable length (2-6 rounds / 4-12 messages per conversation)
 - **Conversation planning**: The system automatically generates a turn-by-turn plan before generating the conversation
 - **Role-based instructions**: Separate instruction templates for USER and ASSISTANT roles
 - **Generated context attributes**: Customer name, issue details, and opening message are generated before the conversation begins
@@ -350,7 +352,7 @@ oumi synth -c configs/examples/synthesis/dynamic_few_shot_synth.yaml
 | Feature | `conversation_synth.yaml` | `multiturn_conversation_synth.yaml` |
 |---|---|---|
 | Approach | Chained `generated_attributes` | `multiturn_attributes` |
-| Turn count | Fixed (4 messages) | Variable (4-12 turns) |
+| Turn count | Fixed (4 messages) | Variable (2-6 rounds / 4-12 messages) |
 | Context threading | Manual via attribute references | Automatic conversation history |
 | Conversation planning | None | Automatic turn-by-turn plan |
 | Output format | `transformed_attributes` (CHAT) | Native conversation object |
@@ -359,8 +361,8 @@ oumi synth -c configs/examples/synthesis/dynamic_few_shot_synth.yaml
 ```yaml
 multiturn_attributes:
   - id: "support_conversation"
-    min_turns: 4
-    max_turns: 12
+    min_turns: 2
+    max_turns: 6
 
     role_instruction_messages:
       USER: |
@@ -427,6 +429,52 @@ oumi synth -c configs/examples/synthesis/multiturn_conversation_synth.yaml
 ```
 
 </details>
+
+### 8. Library Tool-Use Synthesis (`library_tool_use_synth.yaml`)
+
+**Purpose**: Generate multi-turn conversations where an assistant uses real tool calls against a lookup environment, exercising the full `EnvironmentConfig` + native tool-calling stack.
+
+**What it does**: A library patron (one of three personas) chats with LibBot, an assistant that uses two tools — `list_book_catalog` and `lookup_book_status` — to answer questions and check borrow status. Tool calls are dispatched against a `lookup` environment that serves them from a small lookup table, so the same call returns the same result every time.
+
+**Key features**:
+- **Native tool calling**: assistant turns produce real `tool_calls` and the environment returns `Role.TOOL` messages — no text-format `<tool_call>` parsing.
+- **Lookup environment**: tool outputs come from `env_kwargs.lookup_table`, not a model call. Same inputs → same outputs across runs.
+- **Three patron personas**: `anxious_parent`, `enthusiastic_reader`, `busy_professional` — sampled per conversation.
+- **Persona-aware planner**: the conversation planner receives the persona description and matches plan length/style accordingly (terse personas get tighter plans).
+- **Catalog-grounded assistant prompt**: the assistant is explicitly forbidden from calling `lookup_book_status` with a `book_id` it hasn't seen in a recent `list_book_catalog` response — preventing fabricated lookups when patrons ask for off-catalog titles.
+- **Multi-turn dialog**: 4-6 rounds (8-12 messages) per conversation, with up to 6 tool-call rounds within each assistant turn.
+
+**How it differs from `multiturn_conversation_synth.yaml`**:
+
+| Feature | `multiturn_conversation_synth.yaml` | `library_tool_use_synth.yaml` |
+|---|---|---|
+| Action format | Text-format `<ACTION>` blocks | Native `tool_calls` + `Role.TOOL` |
+| State | Stateless prompt-only | Lookup env with lookup table |
+| Reproducibility | Model-dependent | Lookup outputs are reproducible |
+
+**Run with**:
+```bash
+oumi synth -c configs/examples/synthesis/library_tool_use_synth.yaml
+```
+
+### 9. Web Search Tool-Use Synthesis (`web_search_synth.yaml`)
+
+**Purpose**: Generate multi-turn research conversations where an assistant calls a live HTTP JSON API via `EndpointEnvironment`.
+
+**What it does**: Samples a research topic and question style, then runs a multi-turn conversation in which the assistant calls `web_search` against the Parallel Search v1 endpoint (`https://api.parallel.ai/v1/search`) and grounds its answers in the returned excerpts and URLs.
+
+**Key features**:
+- **Live HTTP `endpoint` environment**: forwards validated tool arguments directly to `https://api.parallel.ai/v1/search` using `request_format: arguments`.
+- **Environment-based auth headers**: resolves `x-api-key` from `PARALLEL_API_KEY` via `headers_from_env` so no credentials are stored in YAML.
+- **Safe retry default**: omits `max_retries`, inheriting the `arguments`-mode default of `0` to avoid repeating billed requests.
+- **Provider-adaptable**: includes notes on updating `endpoint_url`, `headers_from_env`, and tool schemas to target other search or JSON API providers.
+
+**Run with**:
+```bash
+export OPENAI_API_KEY="your-openai-api-key"
+export PARALLEL_API_KEY="your-parallel-api-key"
+oumi synth -c configs/examples/synthesis/web_search_synth.yaml
+```
 
 ## Usage Tips
 
@@ -499,8 +547,8 @@ inference_config:
 After generating synthetic data:
 
 1. **Review the output**: Check the generated samples for quality and relevance
-2. **Use for training**: Include the dataset in your training configuration (see our [training guide](../../docs/user_guides/train/train.md) for more details)
+2. **Use for training**: Include the dataset in your training configuration (see our [training guide](../../../docs/user_guides/train/train.md) for more details)
 3. **Iterate and improve**: Modify the synthesis config based on results
 4. **Combine datasets**: Use multiple synthesis runs to create larger, more diverse datasets
 
-For more information, see the [Data Synthesis Guide](../../docs/user_guides/synth.md).
+For more information, see the [Data Synthesis Guide](../../../docs/user_guides/synth.md).

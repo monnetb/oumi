@@ -61,7 +61,6 @@ class GoogleGeminiInferenceEngine(RemoteInferenceEngine):
             ),
             "max_completion_tokens": generation_params.max_new_tokens,
             "temperature": generation_params.temperature,
-            "n": 1,  # Number of completions to generate for each prompt.
         }
 
         if generation_params.top_p is not None:
@@ -69,6 +68,8 @@ class GoogleGeminiInferenceEngine(RemoteInferenceEngine):
 
         if generation_params.stop_strings:
             api_input["stop"] = generation_params.stop_strings
+
+        self._add_tool_params_to_api_input(api_input, conversation, generation_params)
 
         if generation_params.guided_decoding:
             api_input["response_format"] = _convert_guided_decoding_config_to_api_input(
@@ -88,8 +89,10 @@ class GoogleGeminiInferenceEngine(RemoteInferenceEngine):
         return {
             "guided_decoding",
             "max_new_tokens",
+            "parallel_tool_calls",
             "stop_strings",
             "temperature",
+            "tool_choice",
             "top_p",
         }
 

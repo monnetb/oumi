@@ -20,6 +20,7 @@ import logging
 import os
 import shutil
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -30,6 +31,7 @@ from oumi.deploy.base_client import (
     AutoscalingConfig,
     BaseDeploymentClient,
     DeploymentProvider,
+    DeploymentShape,
     Endpoint,
     EndpointState,
     FileResolver,
@@ -44,11 +46,13 @@ from oumi.deploy.fireworks_api import (
     BaseModelDetailsCheckpointFormat,
     DeploymentPrecision,
     GatewayAcceleratorType,
+    GatewayAutoscalingPolicy,
     GatewayBaseModelDetails,
     GatewayCreateModelBody,
     GatewayDeployment,
     GatewayGetModelUploadEndpointBody,
     GatewayGetModelUploadEndpointResponse,
+    GatewayListDeploymentShapeVersionsResponse,
     GatewayListDeploymentsResponse,
     GatewayListModelsResponse,
     GatewayModel,
@@ -56,11 +60,41 @@ from oumi.deploy.fireworks_api import (
     GatewayPEFTDetails,
     GatewayPrepareModelBody,
 )
+from oumi.deploy.fireworks_errors import (
+    FireworksConflictError,
+    classify_fireworks_invalid_request,
+)
 from oumi.deploy.utils import raise_api_error
 
 logger = logging.getLogger(__name__)
 
 _MB = 1024 * 1024
+
+
+def _build_autoscaling_policy(
+    scale_down_window_seconds: int | None,
+    scale_to_zero_window_seconds: int | None,
+) -> GatewayAutoscalingPolicy | None:
+    """Builds a ``GatewayAutoscalingPolicy`` when idle-window kwargs are set.
+
+    Returns ``None`` when neither window is set so the request omits
+    ``autoscalingPolicy`` entirely and Fireworks applies its provider default
+    (10min scale-down, 1h scale-to-zero, 5min minimum).
+    """
+    if scale_down_window_seconds is None and scale_to_zero_window_seconds is None:
+        return None
+    return GatewayAutoscalingPolicy(
+        scaleDownWindow=(
+            f"{scale_down_window_seconds}s"
+            if scale_down_window_seconds is not None
+            else None
+        ),
+        scaleToZeroWindow=(
+            f"{scale_to_zero_window_seconds}s"
+            if scale_to_zero_window_seconds is not None
+            else None
+        ),
+    )
 
 
 # Mapping from Oumi-standard accelerator names (lowercase) to Fireworks REST API
@@ -144,6 +178,31 @@ def _validate_fireworks_model_id(model_id: str) -> None:
 _raise_api_error = raise_api_error
 
 
+@dataclass
+class FireworksDeploymentShape(DeploymentShape):
+    """A ``DeploymentShape`` plus the Fireworks shape resource path.
+
+    ``resource_path`` (e.g. ``accounts/fireworks/deploymentShapes/rft-gpt-oss-20b``)
+    is what CreateDeployment uses to deploy *by shape* instead of by raw
+    hardware. Fireworks-specific; not part of the provider-agnostic shape.
+    """
+
+    resource_path: str | None = None
+
+
+def _strip_version_suffix(resource_name: str | None) -> str | None:
+    """Return the unversioned deployment-shape family path.
+
+    Shape versions are listed as
+    ``accounts/.../deploymentShapes/<family>/versions/<id>``. CreateDeployment
+    takes the family path and binds the latest validated version, so the
+    ``/versions/<id>`` suffix is dropped here. ``None`` passes through.
+    """
+    if resource_name and "/versions/" in resource_name:
+        return resource_name.split("/versions/", 1)[0]
+    return resource_name
+
+
 class FireworksDeploymentClient(BaseDeploymentClient):
     """Fireworks.ai deployment client (async).
 
@@ -208,9 +267,18 @@ class FireworksDeploymentClient(BaseDeploymentClient):
 
     @staticmethod
     def _check_response(response: httpx.Response, context: str) -> None:
-        """Raises if the response indicates an error."""
+        """Raises if the response indicates an error.
+
+        Threads the Fireworks 4xx classifier so 400/422 responses are
+        refined into Fireworks-specific subclasses when their detail
+        strings match.
+        """
         if not response.is_success:
-            _raise_api_error(response, context=context)
+            _raise_api_error(
+                response,
+                context=context,
+                classify_4xx=classify_fireworks_invalid_request,
+            )
 
     @staticmethod
     async def _notify(
@@ -298,6 +366,12 @@ class FireworksDeploymentClient(BaseDeploymentClient):
             inference_model_name=name or None,
             status_code=status_code,
             status_message=status_message,
+            replica_count=deployment.replica_count,
+            accelerator_type=(
+                deployment.accelerator_type.value
+                if deployment.accelerator_type
+                else None
+            ),
         )
 
     @staticmethod
@@ -410,6 +484,9 @@ class FireworksDeploymentClient(BaseDeploymentClient):
 
             # Step 2b: For adapters, read adapter_config.json so we can
             # populate peftDetails with the real r and target_modules.
+            # Remaining adapter validation (base_model present, base model
+            # exists on Fireworks) runs inside ``_do_upload`` so both entry
+            # points share it.
             adapter_config = None
             if model_type == ModelType.ADAPTER:
                 adapter_config = self._read_adapter_config(model_dir)
@@ -419,13 +496,6 @@ class FireworksDeploymentClient(BaseDeploymentClient):
                         f"found in '{model_dir}'. Ensure the directory contains "
                         f"a valid PEFT/LoRA adapter checkpoint."
                     )
-                if not base_model:
-                    raise ValueError(
-                        "Adapter uploads require --base-model. Provide the "
-                        "Fireworks model path of the base model this adapter "
-                        "was trained on (e.g. 'accounts/<account>/models/<id>')."
-                    )
-                await self._verify_base_model_exists(base_model)
 
             @asynccontextmanager
             async def local_resolver(filename: str):
@@ -450,8 +520,12 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         file_inventory: dict[str, int],
         file_resolver: FileResolver,
         progress_callback: ProgressCallback | None = None,
+        *,
+        model_type: ModelType = ModelType.FULL,
+        base_model: str | None = None,
+        adapter_config: dict[str, Any] | None = None,
     ) -> UploadedModel:
-        """Uploads a full model using a pre-computed file inventory and resolver.
+        """Uploads a model using a pre-computed file inventory and resolver.
 
         Unlike ``upload_model()`` which requires all files on local disk, this
         method accepts a ``file_inventory`` (filenames → sizes in bytes) and a
@@ -459,9 +533,10 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         streaming from cloud storage one file at a time, keeping peak disk usage
         to the size of a single shard rather than the full model.
 
-        Only FULL model uploads are supported. Adapter (LoRA) uploads require
-        reading adapter_config.json and verifying the base model — see
-        ``upload_model()`` for that path.
+        Both FULL and ADAPTER uploads are supported. For ADAPTER uploads the
+        caller must supply the adapter's parsed ``adapter_config`` dict and
+        the Fireworks-hosted ``base_model`` resource path — callers resolve
+        the HF → Fireworks base mapping before calling this method.
 
         Args:
             model_name: Fireworks model ID (e.g., ``"my-custom-model"``).
@@ -470,21 +545,34 @@ class FireworksDeploymentClient(BaseDeploymentClient):
                 ``file_resolver(filename)`` must yield a local ``Path`` to the
                 file and clean up after the ``async with`` block exits.
             progress_callback: Optional async progress callback.
+            model_type: FULL or ADAPTER. Defaults to FULL.
+            base_model: Fireworks-hosted base model resource path, required
+                when ``model_type == ADAPTER`` (e.g.
+                ``accounts/fireworks/models/llama-v3p1-8b-instruct``).
+            adapter_config: Parsed ``adapter_config.json`` dict, required when
+                ``model_type == ADAPTER``. Must contain a non-empty
+                ``target_modules`` list; ``r`` defaults to 8 if absent.
 
         Returns:
             ``UploadedModel`` with the Fireworks provider model ID.
+
+        Raises:
+            FireworksInvalidModelIdError: If ``model_name`` violates Fireworks
+                naming rules.
+            ValueError: When ``model_type == ADAPTER`` and ``base_model`` is
+                missing or refers to a model that does not exist / is not
+                ready on Fireworks, or when ``adapter_config`` is missing /
+                has an empty ``target_modules`` list (raised by ``_do_upload``
+                / ``_create_model_resource``).
         """
-        # TODO: Add adapter support. Requires accepting adapter_config dict
-        # and base_model, plus the same validation upload_model() does
-        # (_verify_base_model_exists, target_modules check).
         _validate_fireworks_model_id(model_name)
         return await self._do_upload(
             model_name,
             file_inventory,
             file_resolver,
-            ModelType.FULL,
-            None,
-            None,
+            model_type,
+            base_model,
+            adapter_config,
             progress_callback,
         )
 
@@ -505,8 +593,22 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         """Shared upload implementation: create model → upload files → validate.
 
         Both ``upload_model`` and ``upload_model_with_resolver`` delegate here
-        after their own prep work (source resolution, adapter validation, etc.).
+        after resolving their input to a ``(file_inventory, file_resolver)``
+        pair. Adapter-specific pre-flight (``base_model`` present and ready
+        on Fireworks) runs here so every entry path gets the same guarantees;
+        the ``target_modules`` invariant is enforced downstream in
+        ``_create_model_resource``.
         """
+        if model_type == ModelType.ADAPTER:
+            if not base_model:
+                raise ValueError(
+                    "Adapter uploads require 'base_model'. Provide the "
+                    "Fireworks model path of the base model this adapter "
+                    "was trained on (e.g. 'accounts/fireworks/models/"
+                    "llama-v3p1-8b-instruct')."
+                )
+            await self._verify_base_model_exists(base_model)
+
         hf_files = sorted(file_inventory.keys())
         create_payload = await self._create_model_resource(
             model_name,
@@ -521,6 +623,7 @@ class FireworksDeploymentClient(BaseDeploymentClient):
             file_inventory,
             file_resolver,
             progress_callback,
+            model_type,
         )
         await self._wait_and_validate(model_name, progress_callback)
         return UploadedModel(
@@ -535,6 +638,7 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         file_sizes: dict[str, int],
         file_resolver: FileResolver,
         progress_callback: ProgressCallback | None,
+        model_type: ModelType = ModelType.FULL,
     ) -> None:
         """Upload files using a resolver that provides each file on demand.
 
@@ -548,14 +652,25 @@ class FireworksDeploymentClient(BaseDeploymentClient):
             file_sizes: Mapping of relative filename to file size in bytes.
             file_resolver: Async context manager factory yielding a local Path.
             progress_callback: Optional async progress callback.
+            model_type: FULL or ADAPTER. Determines which config file is
+                expected in the inventory.
         """
         total_bytes = sum(file_sizes.values())
         _MB = 1024 * 1024
-        if "config.json" in file_sizes:
-            logger.info("config.json found (%d bytes)", file_sizes["config.json"])
+        # Adapter (PEFT addon) uploads ship adapter_config.json, never
+        # config.json — the inventory is deliberately filtered to adapter files.
+        # Only full-model uploads require config.json.
+        expected_config = (
+            "adapter_config.json" if model_type == ModelType.ADAPTER else "config.json"
+        )
+        if expected_config in file_sizes:
+            logger.info(
+                "%s found (%d bytes)", expected_config, file_sizes[expected_config]
+            )
         else:
             logger.error(
-                "config.json NOT found in model files: %s",
+                "%s NOT found in model files: %s",
+                expected_config,
                 list(file_sizes.keys()),
             )
         logger.info(
@@ -700,17 +815,23 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         )
 
         if response.is_error:
+            if response.status_code == 409:
+                # Benign under concurrency: another caller created the same
+                # model first. Surface as a typed error so the caller can handle
+                # it accordingly.
+                logger.info("Model '%s' already exists (409).", model_id)
+                raise FireworksConflictError(
+                    detail=response.text or "model already exists",
+                    status_code=409,
+                    method="POST",
+                    url=str(response.request.url),
+                    context=f"create model resource '{model_id}'",
+                )
             logger.error(
                 "Fireworks API error response (HTTP %d): %s",
                 response.status_code,
                 response.text,
             )
-            if response.status_code == 409:
-                logger.error(
-                    "Model ID '%s' already exists. "
-                    "Delete it manually or use a different name.",
-                    model_id,
-                )
             self._check_response(response, f"create model resource '{model_id}'")
 
         created = GatewayModel.model_validate(response.json())
@@ -841,17 +962,13 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         Raises:
             ValueError: If the base model does not exist or is not ready.
         """
-        model_path = self._model_api_path(base_model)
-        response = await self._client.get(model_path)
-        if response.status_code == 404:
+        model = await self.get_model(base_model)
+        if model is None:
             raise ValueError(
                 f"Base model '{base_model}' not found on Fireworks. "
                 f"Upload the base model first with 'oumi deploy upload "
                 f"--model-type full', then retry the adapter upload."
             )
-        self._check_response(response, f"verify base model '{base_model}'")
-
-        model = GatewayModel.model_validate(response.json())
         state = (model.state.value if model.state else "unknown").lower()
         if state != "ready":
             raise ValueError(
@@ -1081,9 +1198,16 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         automatically via ``seek``/``tell``.
         """
         with open(file_path, "rb") as f:
-            response = _requests.put(signed_url, data=f, headers=headers, timeout=600)
+            response = _requests.put(
+                signed_url,
+                data=f,
+                headers=cast(dict[str, str | bytes], headers),
+                timeout=600,
+            )
         if not response.ok:
-            logger.error(
+            # WARNING per attempt; ``_upload_single_file`` retries and
+            # only the final exhaustion is logged at ERROR.
+            logger.warning(
                 "GCS upload failed (HTTP %d, %s %s): %s",
                 response.status_code,
                 response.request.method,
@@ -1156,7 +1280,8 @@ class FireworksDeploymentClient(BaseDeploymentClient):
 
             # Failure handling
             error_body = response.text
-            logger.error(
+            # WARNING per attempt; only the final exhaustion below is ERROR.
+            logger.warning(
                 "Validation attempt %d/%d failed (HTTP %d): %s",
                 attempt + 1,
                 max_retries,
@@ -1194,12 +1319,36 @@ class FireworksDeploymentClient(BaseDeploymentClient):
 
         Returns:
             Status string
+
+        Raises:
+            ValueError: If the model does not exist.
+        """
+        model = await self.get_model(model_id)
+        if model is None:
+            raise ValueError(f"Model '{model_id}' does not exist")
+        return model.state.value if model.state else "unknown"
+
+    async def get_model(self, model_id: str) -> GatewayModel | None:
+        """Gets the full model resource for a Fireworks model, or None if missing.
+
+        Unlike ``get_model_status`` which returns only the state string, this
+        returns the full ``GatewayModel`` pydantic object so callers can
+        inspect additional fields (``kind``, ``peft_details``, etc.). Treats
+        HTTP 404 as "model does not exist" and returns ``None`` instead of
+        raising, so callers can distinguish "missing" from transient errors.
+
+        Args:
+            model_id: Fireworks model ID (short ID or full path).
+
+        Returns:
+            Parsed ``GatewayModel`` if the model exists, else ``None``.
         """
         model_path = self._model_api_path(model_id)
         response = await self._client.get(model_path)
-        self._check_response(response, f"get model status for '{model_id}'")
-        model = GatewayModel.model_validate(response.json())
-        return model.state.value if model.state else "unknown"
+        if response.status_code == 404:
+            return None
+        self._check_response(response, f"get model '{model_id}'")
+        return GatewayModel.model_validate(response.json())
 
     async def prepare_model(
         self, model_id: str, precision: str | None = None
@@ -1228,16 +1377,26 @@ class FireworksDeploymentClient(BaseDeploymentClient):
     async def create_endpoint(
         self,
         model_id: str,
-        hardware: HardwareConfig,
+        hardware: HardwareConfig | None,
         autoscaling: AutoscalingConfig,
         display_name: str | None = None,
         endpoint_id: str | None = None,
+        scale_down_window_seconds: int | None = None,
+        scale_to_zero_window_seconds: int | None = None,
+        deployment_shape: str | None = None,
     ) -> Endpoint:
         """Creates an inference endpoint (deployment) for a model.
 
+        Deploys either by raw ``hardware`` or by a validated
+        ``deployment_shape``. Exactly one must be provided — Fireworks rejects
+        a request carrying both, and passing neither (or a ``None``
+        ``resource_path`` that the caller forgot to handle) raises rather than
+        silently picking a path.
+
         Args:
             model_id: Fireworks model ID
-            hardware: Hardware configuration
+            hardware: Hardware to request. Mutually exclusive with
+                ``deployment_shape``; pass ``None`` when deploying by shape.
             autoscaling: Autoscaling configuration
             display_name: Optional display name
             endpoint_id: Optional caller-supplied deployment ID. When provided,
@@ -1246,20 +1405,46 @@ class FireworksDeploymentClient(BaseDeploymentClient):
                 ``accounts/{account_id}/deployments/{endpoint_id}``. When
                 omitted, Fireworks generates a random ID (the default
                 behavior).
+            scale_down_window_seconds: Idle seconds before removing a replica.
+                ``None`` → Fireworks default (10min).
+            scale_to_zero_window_seconds: Idle seconds before scaling to zero
+                replicas. ``None`` → Fireworks default (1h, 5min minimum).
+                Only meaningful when ``autoscaling.min_replicas == 0``.
+            deployment_shape: Validated deployment-shape resource path
+                (``accounts/fireworks/deploymentShapes/<family>``) to deploy by.
+                Mutually exclusive with ``hardware``; the shape carries its own
+                hardware.
 
         Returns:
             Created Endpoint
+
+        Raises:
+            ValueError: unless exactly one of ``hardware`` / ``deployment_shape``
+                is provided.
         """
-        deployment = GatewayDeployment(
-            baseModel=model_id,
-            acceleratorType=cast(
-                GatewayAcceleratorType, self._to_fireworks_accelerator(hardware)
+        if (hardware is None) == (deployment_shape is None):
+            raise ValueError(
+                "create_endpoint requires exactly one of 'hardware' or "
+                "'deployment_shape'."
+            )
+
+        deployment_kwargs: dict[str, Any] = {
+            "baseModel": model_id,
+            "minReplicaCount": autoscaling.min_replicas,
+            "maxReplicaCount": autoscaling.max_replicas,
+            "autoscalingPolicy": _build_autoscaling_policy(
+                scale_down_window_seconds, scale_to_zero_window_seconds
             ),
-            acceleratorCount=hardware.count,
-            minReplicaCount=autoscaling.min_replicas,
-            maxReplicaCount=autoscaling.max_replicas,
-            displayName=display_name,
-        )
+            "displayName": display_name,
+        }
+        if deployment_shape is not None:
+            deployment_kwargs["deploymentShape"] = deployment_shape
+        elif hardware is not None:
+            deployment_kwargs["acceleratorType"] = cast(
+                GatewayAcceleratorType, self._to_fireworks_accelerator(hardware)
+            )
+            deployment_kwargs["acceleratorCount"] = hardware.count
+        deployment = GatewayDeployment(**deployment_kwargs)
 
         params: dict[str, Any] = {}
         if endpoint_id is not None:
@@ -1295,6 +1480,8 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         endpoint_id: str,
         autoscaling: AutoscalingConfig | None = None,
         hardware: HardwareConfig | None = None,
+        scale_down_window_seconds: int | None = None,
+        scale_to_zero_window_seconds: int | None = None,
     ) -> Endpoint:
         """Updates a deployment's configuration (autoscaling and/or hardware).
 
@@ -1306,6 +1493,11 @@ class FireworksDeploymentClient(BaseDeploymentClient):
             endpoint_id: Fireworks deployment ID
             autoscaling: New autoscaling configuration
             hardware: New hardware configuration
+            scale_down_window_seconds: Idle seconds before removing a replica.
+                ``None`` leaves the deployment's current policy unchanged.
+            scale_to_zero_window_seconds: Idle seconds before scaling to zero
+                replicas. Only meaningful when ``autoscaling.min_replicas == 0``.
+                ``None`` leaves the deployment's current policy unchanged.
 
         Returns:
             Updated Endpoint
@@ -1316,6 +1508,9 @@ class FireworksDeploymentClient(BaseDeploymentClient):
             baseModel=current.model_id,
             minReplicaCount=autoscaling.min_replicas if autoscaling else None,
             maxReplicaCount=autoscaling.max_replicas if autoscaling else None,
+            autoscalingPolicy=_build_autoscaling_policy(
+                scale_down_window_seconds, scale_to_zero_window_seconds
+            ),
             acceleratorType=cast(
                 GatewayAcceleratorType | None,
                 self._to_fireworks_accelerator(hardware) if hardware else None,
@@ -1394,6 +1589,64 @@ class FireworksDeploymentClient(BaseDeploymentClient):
         return [
             HardwareConfig(accelerator=name, count=1) for name in FIREWORKS_ACCELERATORS
         ]
+
+    async def list_deployment_shapes(
+        self, base_model: str | None = None
+    ) -> list[FireworksDeploymentShape]:
+        """Lists ``latest_validated`` deployment shapes published by Fireworks.
+
+        Paginates ``/v1/accounts/-/deploymentShapes/-/versions``, optionally
+        scoped to one base-model resource path. Shapes missing any of the
+        three load-bearing fields are dropped.
+        """
+        filter_clauses = ["latest_validated=true"]
+        if base_model:
+            filter_clauses.insert(0, f'snapshot.base_model="{base_model}"')
+        params_base = {
+            "filter": " AND ".join(filter_clauses),
+            "order_by": "create_time desc",
+        }
+
+        shapes: list[FireworksDeploymentShape] = []
+        page_token: str | None = None
+        while True:
+            params = dict(params_base)
+            if page_token:
+                params["pageToken"] = page_token
+
+            response = await self._client.get(
+                "/v1/accounts/-/deploymentShapes/-/versions",
+                params=params,
+            )
+            self._check_response(response, "list deployment shapes")
+            resp = GatewayListDeploymentShapeVersionsResponse.model_validate(
+                response.json()
+            )
+
+            for version in resp.deployment_shape_versions or []:
+                snapshot = version.snapshot
+                if snapshot is None:
+                    continue
+                if (
+                    snapshot.base_model is None
+                    or snapshot.accelerator_type is None
+                    or snapshot.accelerator_count is None
+                ):
+                    continue
+                shapes.append(
+                    FireworksDeploymentShape(
+                        base_model=snapshot.base_model,
+                        accelerator_type=snapshot.accelerator_type,
+                        accelerator_count=snapshot.accelerator_count,
+                        resource_path=_strip_version_suffix(version.name),
+                    )
+                )
+
+            page_token = resp.next_page_token
+            if not page_token:
+                break
+
+        return shapes
 
     async def list_models(
         self, include_public: bool = False, organization: str | None = None

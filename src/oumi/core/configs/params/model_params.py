@@ -21,8 +21,16 @@ from huggingface_hub.errors import HFValidationError
 from omegaconf import MISSING
 from transformers.utils import find_adapter_config_file, is_flash_attn_2_available
 
+from oumi.core.configs.internal.supported_models import (
+    is_custom_model,
+    is_dual_mode_model_using_model_name,
+    is_vision_language_model_using_model_name,
+)
 from oumi.core.configs.params.base_params import BaseParams
-from oumi.core.types.exceptions import HardwareException
+from oumi.exceptions import (
+    HardwareException,
+    OumiConfigError,
+)
 from oumi.utils.logging import logger
 from oumi.utils.torch_utils import get_torch_dtype
 
@@ -46,6 +54,13 @@ class ModelParams(BaseParams):
 
     If provided, this adapter will be loaded and applied to the base model. The
     adapter path could alternatively be specified in `model_name`.
+    """
+
+    adapter_trainable: bool = False
+    """Whether the adapter loaded from `adapter_model` keeps trainable weights.
+
+    PEFT loads adapters frozen by default, which suits inference. Set True to continue
+    training an existing adapter, e.g. DPO on top of an SFT LoRA.
     """
 
     tokenizer_name: str | None = None
@@ -151,8 +166,9 @@ class ModelParams(BaseParams):
 
     chat_template_kwargs: dict[str, Any] | None = None
     """Additional keyword args to pass to the chat template renderer.
-    Currently, it is only used by the vLLM inference engine to pass additional kwargs
-    for generation of assistant messages.
+
+    Applied wherever the tokenizer renders a chat template, in training and
+    inference, so a model trains and generates under the same template arguments.
     """
 
     attn_implementation: str | None = None
@@ -217,10 +233,37 @@ class ModelParams(BaseParams):
     other parts fixed.
     """
 
+    text_only: bool = False
+    """Whether to load a multimodal model as a text-only language model.
+
+    Some models (e.g. Qwen3.5) ship the same weights as both a vision-language
+    model and a text-only language model. If True, only the language backbone is
+    loaded and the vision tower is skipped, so image inputs are ignored.
+
+    Only applies to models that provide a text-only variant; setting it on a
+    vision-only model (e.g. Qwen3-VL) raises an error.
+
+    Defaults to False.
+    """
+
     model_revision: str | None = None
     """The revision of the model to use.
 
     This is used to specify the version of the model to use.
+    """
+
+    tool_call_parser: str | None = None
+    """Name of a vLLM tool-call parser to apply to assistant outputs.
+
+    When set, the local ``VLLMInferenceEngine`` instantiates the matching
+    parser from ``vllm.tool_parsers`` (e.g. ``"hermes"``, ``"qwen3_xml"``,
+    ``"llama4_pythonic"``, ``"mistral"``), runs it over the model's output
+    text, and populates ``Message.tool_calls`` on the returned message
+    instead of leaving the tool-call tokens as raw text. ``finish_reason``
+    is set to ``tool_calls`` when calls are extracted.
+
+    Has no effect on engines other than vLLM. Tied to vLLM internals;
+    available parsers depend on the installed vLLM version.
     """
 
     def __post_init__(self):
@@ -234,7 +277,7 @@ class ModelParams(BaseParams):
                 self.processor_kwargs.keys()
             )
             if len(conflicting_keys) > 0:
-                raise ValueError(
+                raise OumiConfigError(
                     "processor_kwargs attempts to override the following "
                     f"reserved fields: {conflicting_keys}. "
                     "Use properties of ModelParams instead."
@@ -257,10 +300,8 @@ class ModelParams(BaseParams):
             # will be downloaded from HF Hub if it's not already cached.
             try:
                 adapter_config_file = find_adapter_config_file(self.model_name)
-            except (OSError, HFValidationError) as e:
-                # OSError: model folder doesn't exist or doesn't contain adapter
-                # HFValidationError: model_name is not a valid HuggingFace repo ID
-                # (e.g., remote API model names like "accounts/fireworks/models/...")
+            except (OSError, HFValidationError, RuntimeError) as e:
+                # RuntimeError: the Hub is unreachable, e.g. `gpt-4o` with no network
                 logger.debug(
                     f"Model folder does not contain an adapter: {self.model_name} "
                     f"({type(e).__name__})"
@@ -280,11 +321,22 @@ class ModelParams(BaseParams):
                 # present, set it to the base model name found in the adapter config,
                 # if present. Error otherwise.
                 if len(list(adapter_dir.glob("config.json"))) == 0:
-                    with open(adapter_config_file) as f:
-                        adapter_config = json.load(f)
+                    try:
+                        with open(adapter_config_file) as f:
+                            adapter_config = json.load(f)
+                    except OSError as e:
+                        raise OumiConfigError(
+                            f"Failed to read adapter config at "
+                            f"{adapter_config_file}: {e}"
+                        ) from e
+                    except json.JSONDecodeError as e:
+                        raise OumiConfigError(
+                            f"Adapter config at {adapter_config_file} contains invalid "
+                            f"JSON: (line {e.lineno}, col {e.colno}): {e.msg}"
+                        ) from e
                     model_name = adapter_config.get("base_model_name_or_path")
                     if not model_name:
-                        raise ValueError(
+                        raise OumiConfigError(
                             "`model_name` specifies an adapter model only,"
                             " but the base model could not be found!"
                         )
@@ -304,4 +356,35 @@ class ModelParams(BaseParams):
             )
 
         if self.model_max_length is not None and self.model_max_length <= 0:
-            raise ValueError("model_max_length must be a positive integer or None.")
+            raise OumiConfigError(
+                "model_max_length must be a positive integer or None."
+            )
+
+        if self.text_only:
+            if not is_custom_model(self.model_name) and not (
+                is_dual_mode_model_using_model_name(
+                    self.model_name,
+                    trust_remote_code=self.trust_remote_code,
+                    revision=self.model_revision,
+                )
+            ):
+                if is_vision_language_model_using_model_name(
+                    self.model_name,
+                    trust_remote_code=self.trust_remote_code,
+                    revision=self.model_revision,
+                ):
+                    # Vision-only model (e.g. Qwen3-VL): no text-only load path.
+                    raise OumiConfigError(
+                        f"text_only=True is not valid for model "
+                        f"'{self.model_name}'. It is only supported for models that "
+                        "ship both a vision-language and a text-only variant of the "
+                        "same weights (e.g. Qwen3.5). This model is vision-only and "
+                        "has no text-only variant. Remove text_only or use a model "
+                        "that provides one."
+                    )
+                # Plain text model (e.g. Llama): already text-only, so the flag has
+                # nothing to skip. Accept it but warn that it has no effect.
+                logger.warning(
+                    f"text_only=True has no effect for model '{self.model_name}': "
+                    "it is already a text-only model."
+                )

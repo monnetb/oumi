@@ -31,6 +31,7 @@ from oumi.core.configs.params.gold_params import GoldParams
 from oumi.core.configs.params.grpo_params import GrpoParams
 from oumi.core.configs.params.profiler_params import ProfilerParams
 from oumi.core.configs.params.telemetry_params import TelemetryParams
+from oumi.exceptions import OumiConfigError
 from oumi.utils.str_utils import sanitize_run_name
 
 
@@ -361,8 +362,8 @@ class TrainingParams(BaseParams):
     """The names of the reward function in the Oumi registry to use for reinforcement
     learning.
 
-    Only supported with the TRL_GRPO and VERL_GRPO trainers. Currently,
-    VERL_GRPO only supports specifying a single reward function.
+    Only supported with the TRL_GRPO and VERL_GRPO trainers. Several functions
+    are combined as the weighted sum of their scores (see ``reward_weights``).
 
     For TRL_GRPO, refer to https://huggingface.co/docs/trl/main/en/grpo_trainer
     for documentation about the function signature.
@@ -370,6 +371,13 @@ class TrainingParams(BaseParams):
     For VERL_GRPO, refer to
     https://verl.readthedocs.io/en/latest/preparation/reward_function.html
     for documentation about the function signature.
+    """
+
+    reward_weights: list[float] | None = None
+    """One weight per entry of ``reward_functions``; the reward is their weighted sum.
+
+    Defaults to a weight of 1 for every function. Only supported with the
+    TRL_GRPO and VERL_GRPO trainers.
     """
 
     reward_function_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -480,8 +488,13 @@ class TrainingParams(BaseParams):
     - "epoch": Evaluation is done at the end of each epoch.
     """
 
-    eval_steps: int = 500
-    """Number of update steps between two evaluations if eval_strategy="steps".
+    eval_steps: int | float = 500
+    """Interval between evaluations if eval_strategy="steps".
+
+    If int, run validation every `eval_steps` update steps. If float in (0, 1),
+    HF and TRL trainers run validation every `ceil(eval_steps * max_steps)` update
+    steps. For example, with `eval_steps=0.2` and `max_steps=100`, validation
+    runs every 20 steps, five times in total.
 
     Ignored if eval_strategy is not "steps".
     """
@@ -813,7 +826,7 @@ class TrainingParams(BaseParams):
         if isinstance(self.dataloader_num_workers, int):
             dataloader_num_workers = self.dataloader_num_workers
         else:
-            raise ValueError(
+            raise OumiConfigError(
                 "Unexpected type of dataloader_num_workers: "
                 f"{type(self.dataloader_num_workers)} "
                 f"({self.dataloader_num_workers}). Must be `int`."
@@ -866,6 +879,14 @@ class TrainingParams(BaseParams):
             config_class = transformers.TrainingArguments
 
         trainer_kwargs = copy.deepcopy(self.trainer_kwargs)
+        # Merged over oumi's accelerator_config below instead of colliding with it,
+        # e.g. {"gradient_accumulation_kwargs": {"sync_each_batch": True}}.
+        accelerator_config_overrides = trainer_kwargs.pop("accelerator_config", {})
+        if not isinstance(accelerator_config_overrides, dict):
+            raise OumiConfigError(
+                "trainer_kwargs['accelerator_config'] must be a dict, got "
+                f"{type(accelerator_config_overrides).__name__}."
+            )
 
         # Add DeepSpeed configuration if enabled
         # NOTE: DeepSpeed config is passed directly to trainer_kwargs instead of through
@@ -888,12 +909,20 @@ class TrainingParams(BaseParams):
             trainer_kwargs["deepspeed"] = deepspeed_config
 
         if self.trainer_type == TrainerType.TRL_GRPO:
+            if self.reward_weights is not None:
+                if "reward_weights" in trainer_kwargs:
+                    raise OumiConfigError(
+                        "reward_weights is set both in trainer_kwargs and as a "
+                        "TrainingParams field. Remove it from trainer_kwargs "
+                        "and keep training.reward_weights."
+                    )
+                trainer_kwargs["reward_weights"] = list(self.reward_weights)
             grpo_kwargs = self.grpo.to_hf_trainer_kwargs()
             conflicting_keys = set(trainer_kwargs.keys()).intersection(
                 grpo_kwargs.keys()
             )
             if len(conflicting_keys) > 0:
-                raise ValueError(
+                raise OumiConfigError(
                     "trainer_kwargs attempt to override the following "
                     f"GRPO kwargs: {conflicting_keys}. "
                     "Use properties of GrpoParams instead."
@@ -906,7 +935,7 @@ class TrainingParams(BaseParams):
                 gkd_kwargs.keys()
             )
             if len(conflicting_keys) > 0:
-                raise ValueError(
+                raise OumiConfigError(
                     "trainer_kwargs attempt to override the following "
                     f"GKD kwargs: {conflicting_keys}. "
                     "Use properties of GkdParams instead."
@@ -919,7 +948,7 @@ class TrainingParams(BaseParams):
                 gold_kwargs.keys()
             )
             if len(conflicting_keys) > 0:
-                raise ValueError(
+                raise OumiConfigError(
                     "trainer_kwargs attempt to override the following "
                     f"GOLD kwargs: {conflicting_keys}. "
                     "Use properties of GoldParams instead."
@@ -982,6 +1011,7 @@ class TrainingParams(BaseParams):
                 "split_batches": False,
                 "even_batches": True,
                 "use_seedable_sampler": True,
+                **accelerator_config_overrides,
             },
             seed=self.seed,
             data_seed=self.data_seed,
@@ -1015,23 +1045,35 @@ class TrainingParams(BaseParams):
         if isinstance(self.dataloader_num_workers, str) and not (
             self.dataloader_num_workers == "auto"
         ):
-            raise ValueError(
+            raise OumiConfigError(
                 "Unknown value of "
                 f"dataloader_num_workers: {self.dataloader_num_workers}"
             )
 
         if self.gradient_accumulation_steps < 1:
-            raise ValueError("gradient_accumulation_steps must be >= 1.")
+            raise OumiConfigError("gradient_accumulation_steps must be >= 1.")
 
         if self.max_grad_norm is not None and self.max_grad_norm < 0:
-            raise ValueError("max_grad_norm must be >= 0.")
+            raise OumiConfigError("max_grad_norm must be >= 0.")
 
         if not (self.max_steps > 0 or self.num_train_epochs > 0):
-            raise ValueError(
+            raise OumiConfigError(
                 "At least one of max_steps and num_train_epochs must be positive. "
                 f"Actual: max_steps: {self.max_steps}, "
                 f"num_train_epochs: {self.num_train_epochs}."
             )
+
+        if isinstance(self.eval_steps, float):
+            if not 0 < self.eval_steps < 1:
+                raise OumiConfigError(
+                    "Fractional eval_steps must be greater than 0 and less than 1. "
+                    "Use an integer for a fixed number of steps."
+                )
+            if self.trainer_type in (TrainerType.OUMI, TrainerType.VERL_GRPO):
+                raise OumiConfigError(
+                    "Fractional eval_steps are only supported by Hugging Face and "
+                    f"TRL trainers. Actual trainer_type: {self.trainer_type}."
+                )
 
         if self.reward_functions is not None:
             function_names = [name for name in self.reward_functions if name]
@@ -1039,20 +1081,31 @@ class TrainingParams(BaseParams):
                 self.trainer_type not in (TrainerType.TRL_GRPO, TrainerType.VERL_GRPO)
                 and len(function_names) > 0
             ):
-                raise ValueError(
+                raise OumiConfigError(
                     "reward_functions may only be defined for the TRL_GRPO or VERL_GRPO"
                     f"trainers. Actual: {self.trainer_type}"
                 )
-            if self.trainer_type == TrainerType.VERL_GRPO and len(function_names) > 1:
-                raise ValueError(
-                    "VERL_GRPO only supports a single reward function. "
-                    f"Actual: {function_names}"
+            if self.reward_weights is not None and len(self.reward_weights) != len(
+                function_names
+            ):
+                raise OumiConfigError(
+                    f"reward_weights has {len(self.reward_weights)} entries but "
+                    f"reward_functions has {len(function_names)}: {function_names}"
                 )
+        elif self.reward_weights is not None:
+            raise OumiConfigError("reward_weights requires reward_functions to be set.")
+        if self.reward_weights is not None and any(
+            isinstance(weight, bool) or not isinstance(weight, (int, float))
+            for weight in self.reward_weights
+        ):
+            raise OumiConfigError(
+                f"reward_weights must be numbers. Actual: {self.reward_weights}"
+            )
         if self.reward_function_kwargs and self.trainer_type not in (
             TrainerType.TRL_GRPO,
             TrainerType.VERL_GRPO,
         ):
-            raise ValueError(
+            raise OumiConfigError(
                 "reward_function_kwargs is only supported for the TRL_GRPO or "
                 "VERL_GRPO trainers. Either remove reward_function_kwargs or set "
                 f"trainer_type accordingly. Actual: {self.trainer_type}"
@@ -1063,7 +1116,7 @@ class TrainingParams(BaseParams):
             self.trainer_type == TrainerType.TRL_GRPO
             and self.include_performance_metrics
         ):
-            raise ValueError(
+            raise OumiConfigError(
                 "`include_performance_metrics` is not supported for TRL_GRPO trainer."
             )
 

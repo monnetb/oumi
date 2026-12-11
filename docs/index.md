@@ -60,6 +60,7 @@ get_started/tutorials
 
 user_guides/train/train
 user_guides/infer/infer
+user_guides/deploy
 user_guides/evaluate/evaluate
 user_guides/analyze/analyze
 user_guides/judge/judge
@@ -107,6 +108,7 @@ faq/oom
 
 development/dev_setup
 development/contributing
+development/agentic_synthesis_environments
 development/code_of_conduct
 development/style_guide
 development/docs_guide
@@ -253,7 +255,6 @@ Oumi OSS is a community-first effort. Whether you are a developer, a researcher,
 - Check the {doc}`FAQ <faq/troubleshooting>` for common questions and troubleshooting
 - Open an issue on [GitHub](https://github.com/oumi-ai/oumi/issues) for bug reports or feature requests
 - Read [`CONTRIBUTING.md`](https://github.com/oumi-ai/oumi/blob/main/CONTRIBUTING.md) to send your first Pull Request
-- Explore our [open collaboration](https://oumi.ai/community) page to join community research efforts
 
 ```{raw} html
 <script>

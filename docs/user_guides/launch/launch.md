@@ -253,6 +253,70 @@ run: |
 ````
 :::
 
+:::{tab-item} Nebius
+````{dropdown} sample-nebius-job.yaml
+```yaml
+name: sample-nebius-job
+
+resources:
+  cloud: nebius
+  accelerators: "A100"
+  # Nebius currently supports on-demand GPU VMs. Spot is not supported.
+  use_spot: false
+  disk_size: 500  # Disk size in GBs
+
+num_nodes: 1  # Set to a larger number for multi-node training.
+
+working_dir: .
+
+envs:
+  OUMI_RUN_NAME: sample.nebius.job
+
+setup: |
+  set -e
+  pip install uv && uv pip install --system 'oumi[gpu]'
+
+# NOTE: Update this section with your training command.
+run: |
+  set -e  # Exit if any command failed.
+  oumi train -c ./path/to/your/config
+```
+````
+
+Nebius support is provided through SkyPilot. Enable it the same way as other providers: run `sky check` and follow the instructions for the "Nebius" row (see the [SkyPilot Nebius docs](https://docs.skypilot.co/en/latest/cloud-setup/cloud-permissions/nebius.html)).
+:::
+
+:::{tab-item} Slurm (via SkyPilot)
+````{dropdown} sample-sky-slurm-job.yaml
+```yaml
+name: sample-sky-slurm-job
+
+resources:
+  cloud: sky-slurm
+  region: my-slurm-cluster  # Matches a `Host` entry in ~/.slurm/config
+  zone: gpu                 # Optional Slurm partition (queue)
+  accelerators: "H100:8"
+
+num_nodes: 1
+
+working_dir: .
+
+envs:
+  OUMI_RUN_NAME: sample.sky-slurm.job
+
+setup: |
+  set -e
+  pip install uv && uv pip install --system 'oumi[gpu]'
+
+run: |
+  set -e
+  oumi train -c ./path/to/your/config
+```
+````
+
+`sky-slurm` routes jobs to an existing Slurm cluster via SkyPilot. Configure SSH access to the login node in `~/.slurm/config`, then reference the `Host` entry via `region` (and an optional partition via `zone`). See the [SkyPilot Slurm docs](https://docs.skypilot.co/en/latest/reference/slurm/slurm-getting-started.html) for cluster setup. Distinct from the native `cloud: slurm` (SSH+`sbatch`); use `sky-slurm` for unified handling with other SkyPilot clouds.
+:::
+
 :::{tab-item} Lambda
 ````{dropdown} sample-lambda-job.yaml
 ```yaml
@@ -554,7 +618,7 @@ To stop the cluster when you are done to avoid extra charges, run:
 oumi launch stop --cluster my-cluster
 ```
 
-In addition, the Oumi launcher automatically sets [`idle_minutes_to_autostop`](https://docs.skypilot.co/en/latest/reference/api.html#sky.launch) to 60, i.e. clusters will stop automatically after 60 minutes of no jobs running. Note that this isn't done for clouds that don't support stopping jobs, like RunPod and Lambda.
+In addition, the Oumi launcher automatically sets [`idle_minutes_to_autostop`](https://docs.skypilot.co/en/latest/reference/api.html#sky.launch) to 60, i.e. clusters will stop automatically after 60 minutes of no jobs running. This default is not applied to clouds that don't support stopping jobs, like RunPod and Lambda. If you pass `idle_minutes_to_autostop` yourself, it is forwarded to SkyPilot on every cloud.
 
 Stopped clusters preserve their disk, and are quicker to initialize than turning up a brand new cluster. Stopped clusters can be automatically restarted by specifying them in an `oumi launch up` command.
 
@@ -575,7 +639,7 @@ import oumi.launcher as launcher
 launcher.stop(cloud_name="gcp", cluster_name="my-cluster")
 ```
 
-In addition, Oumi automatically sets [`idle_minutes_to_autostop`](https://docs.skypilot.co/en/latest/reference/api.html#sky.launch) to 60, i.e. clusters will stop automatically after 60 minutes of no jobs running. Note that this isn't done for clouds that don't support stopping jobs, like RunPod and Lambda.
+In addition, Oumi automatically sets [`idle_minutes_to_autostop`](https://docs.skypilot.co/en/latest/reference/api.html#sky.launch) to 60, i.e. clusters will stop automatically after 60 minutes of no jobs running. This default is not applied to clouds that don't support stopping jobs, like RunPod and Lambda. If you pass `idle_minutes_to_autostop` yourself, it is forwarded to SkyPilot on every cloud.
 
 Stopped clusters preserve their disk, and are quicker to initialize than turning up a brand new cluster. Stopped clusters can be automatically restarted by specifying them in a `launcher.up(...)` command.
 

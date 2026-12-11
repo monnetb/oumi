@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from oumi.core.configs.params.base_params import BaseParams
+from oumi.exceptions import OumiConfigError
 
 
 @dataclass
@@ -32,14 +33,35 @@ class RemoteParams(BaseParams):
     api_key_env_varname: str | None = None
     """Name of the environment variable containing the API key for authentication."""
 
-    max_retries: int = 3
-    """Maximum number of retries to attempt when calling an API."""
+    user_id: str | None = None
+    """Opaque end-user identifier forwarded to the provider for abuse attribution.
+
+    Sent as OpenAI ``user`` / Anthropic ``metadata.user_id``; omitted when unset.
+    """
+
+    max_retries: int = 5
+    """Maximum number of retries when an API call fails with a retriable error.
+
+    Applies to every retriable failure (429, 5xx, connection/timeout errors),
+    not just rate limits. With the default backoff this allows roughly 100s of
+    total wait across attempts before giving up.
+    """
 
     retry_backoff_base: float = 1.0
-    """Base delay in seconds for exponential backoff between retries."""
+    """Base delay in seconds for exponential backoff between retries.
+
+    The delay is ``min(retry_backoff_base * 10 ** (attempt - 1),
+    retry_backoff_max)`` (a 10x step per attempt), so with the defaults the
+    waits are ~1s, 10s, then 30s (capped). A longer server-provided Retry-After
+    replaces the step; a shorter one never shortens it.
+    """
 
     retry_backoff_max: float = 30.0
-    """Maximum delay in seconds between retries."""
+    """Maximum delay in seconds for the exponential backoff schedule.
+
+    Caps the computed backoff only; a longer server-provided Retry-After is
+    honored in full and is not bounded by this value.
+    """
 
     connection_timeout: float = 300.0
     """Timeout in seconds for a request to an API."""
@@ -52,7 +74,9 @@ class RemoteParams(BaseParams):
 
     When set, the engine enforces this limit the sliding window algo in RateLimiter. If
     the limit is reached, workers sleep until the oldest request in the 60 second window
-    expires. In line with the RPM limits per OpenAI and Anthropic docs.
+    expires. In line with the RPM limits per OpenAI and Anthropic docs. A request
+    counts when it is sent, so requests still in flight, failed attempts and retries
+    count too.
 
     - OpenAI: https://platform.openai.com/settings/organization/limits
     - OpenAI: https://developers.openai.com/api/docs/guides/rate-limits
@@ -126,37 +150,43 @@ class RemoteParams(BaseParams):
     def __post_init__(self):
         """Validate the remote parameters."""
         if self.num_workers < 1:
-            raise ValueError(
+            raise OumiConfigError(
                 "Number of num_workers must be greater than or equal to 1."
             )
         if self.requests_per_minute is not None and self.requests_per_minute < 1:
-            raise ValueError("requests_per_minute must be greater than or equal to 1.")
+            raise OumiConfigError(
+                "requests_per_minute must be greater than or equal to 1."
+            )
         if (
             self.input_tokens_per_minute is not None
             and self.input_tokens_per_minute < 1
         ):
-            raise ValueError(
+            raise OumiConfigError(
                 "input_tokens_per_minute must be greater than or equal to 1."
             )
         if (
             self.output_tokens_per_minute is not None
             and self.output_tokens_per_minute < 1
         ):
-            raise ValueError(
+            raise OumiConfigError(
                 "output_tokens_per_minute must be greater than or equal to 1."
             )
         if self.politeness_policy < 0:
-            raise ValueError("Politeness policy must be greater than or equal to 0.")
+            raise OumiConfigError(
+                "Politeness policy must be greater than or equal to 0."
+            )
         if self.connection_timeout < 0:
-            raise ValueError("Connection timeout must be greater than or equal to 0.")
+            raise OumiConfigError(
+                "Connection timeout must be greater than or equal to 0."
+            )
         if not np.isfinite(self.politeness_policy):
-            raise ValueError("Politeness policy must be finite.")
+            raise OumiConfigError("Politeness policy must be finite.")
         if self.max_retries < 0:
-            raise ValueError("Max retries must be greater than or equal to 0.")
+            raise OumiConfigError("Max retries must be greater than or equal to 0.")
         if self.retry_backoff_base <= 0:
-            raise ValueError("Retry backoff base must be greater than 0.")
+            raise OumiConfigError("Retry backoff base must be greater than 0.")
         if self.retry_backoff_max < self.retry_backoff_base:
-            raise ValueError(
+            raise OumiConfigError(
                 "Retry backoff max must be greater than or equal to retry backoff base."
             )
 
@@ -221,10 +251,12 @@ class AdaptiveConcurrencyParams(BaseParams):
     is 100, and the backoff factor is 0.8, the concurrency will be reduced to 80).
     """
 
-    recovery_threshold: float = 0.00
-    """Error rate threshold (0.00 = 0%) to allow recovery.
+    recovery_threshold: float = 0.005
+    """Error rate at or below which recovery from backoff is allowed.
 
-    If the error rate is less than this threshold, recovery will be triggered.
+    Sits just below ``error_threshold`` to form a hysteresis band: back off above
+    ``error_threshold``, recover at or below ``recovery_threshold``, hold between.
+    A value of ``0.0`` would require a perfectly error-free window to ever recover.
     """
 
     min_window_size: int = 10
@@ -237,24 +269,28 @@ class AdaptiveConcurrencyParams(BaseParams):
     def __post_init__(self):
         """Validate the adaptive concurrency parameters."""
         if self.min_concurrency < 1:
-            raise ValueError("Min concurrency must be greater than or equal to 1.")
+            raise OumiConfigError("Min concurrency must be greater than or equal to 1.")
         if self.max_concurrency < self.min_concurrency:
-            raise ValueError(
+            raise OumiConfigError(
                 "Max concurrency must be greater than or equal to min concurrency."
             )
         if self.initial_concurrency_factor < 0 or self.initial_concurrency_factor > 1:
-            raise ValueError("Initial concurrency factor must be between 0 and 1.")
+            raise OumiConfigError("Initial concurrency factor must be between 0 and 1.")
         if self.concurrency_step < 1:
-            raise ValueError("Concurrency step must be greater than or equal to 1.")
+            raise OumiConfigError(
+                "Concurrency step must be greater than or equal to 1."
+            )
         if self.min_update_time <= 0:
-            raise ValueError("Min update time must be greater than 0.")
+            raise OumiConfigError("Min update time must be greater than 0.")
         if self.error_threshold < 0 or self.error_threshold > 1:
-            raise ValueError("Error threshold must be between 0 and 1.")
+            raise OumiConfigError("Error threshold must be between 0 and 1.")
         if self.backoff_factor <= 0:
-            raise ValueError("Backoff factor must be greater than 0.")
+            raise OumiConfigError("Backoff factor must be greater than 0.")
         if self.recovery_threshold < 0 or self.recovery_threshold > 1:
-            raise ValueError("Recovery threshold must be between 0 and 1.")
+            raise OumiConfigError("Recovery threshold must be between 0 and 1.")
         if self.recovery_threshold >= self.error_threshold:
-            raise ValueError("Recovery threshold must be less than error threshold.")
+            raise OumiConfigError(
+                "Recovery threshold must be less than error threshold."
+            )
         if self.min_window_size < 1:
-            raise ValueError("Min window size must be greater than or equal to 1.")
+            raise OumiConfigError("Min window size must be greater than or equal to 1.")

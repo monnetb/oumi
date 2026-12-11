@@ -13,12 +13,19 @@
 # limitations under the License.
 
 import base64
-from typing import Any
+from typing import Any, Literal
 
 import PIL.Image
 
 from oumi.core.tokenizers.base_tokenizer import BaseTokenizer
-from oumi.core.types.conversation import ContentItem, Conversation, Message, Type
+from oumi.core.types.conversation import (
+    ContentItem,
+    Conversation,
+    Message,
+    Role,
+    Type,
+)
+from oumi.core.types.tool_call import FunctionCall
 from oumi.utils.image_utils import (
     DEFAULT_IMAGE_MODE,
     load_image_png_bytes_from_path,
@@ -209,9 +216,65 @@ def convert_message_to_json_content(
     """
     if isinstance(message.content, str):
         return message.content
+    if message.content is None:
+        return ""
 
     assert isinstance(message.content, list)
     return convert_content_items_to_json_list(message.content_items)
+
+
+def _has_tool_metadata(message: Message) -> bool:
+    """Whether a message carries tool-calling fields that need 1:1 dict mapping."""
+    return message.tool_calls is not None or message.tool_call_id is not None
+
+
+def split_assistant_content_and_tool_calls(messages: list[Message]) -> list[Message]:
+    """Splits assistant narration from tool calls while preserving their order.
+
+    Some chat templates render tool calls before the text when both are stored on
+    one assistant message. Splitting the message preserves the original chronology:
+    assistant narration, assistant tool call, then tool response.
+
+    The transformation is idempotent: messages that contain only narration or only
+    tool calls are returned unchanged. Callers must opt in only for chat templates
+    that support adjacent assistant messages.
+
+    Args:
+        messages: The messages to normalize.
+
+    Returns:
+        A message list with fused assistant narration and tool calls split apart.
+    """
+    result: list[Message] = []
+    for message in messages:
+        if (
+            message.role == Role.ASSISTANT
+            and message.tool_calls
+            and isinstance(message.content, str)
+            # Do not create a narration turn for empty or whitespace-only content.
+            and message.content.strip()
+        ):
+            # Append the narration first and retain its message-level metadata.
+            result.append(
+                message.model_copy(
+                    update={
+                        "tool_calls": None,
+                        "tool_call_id": None,
+                    }
+                )
+            )
+            # Append only the tool calls next. Constructing a fresh message avoids
+            # duplicating narration-only fields such as id and reasoning_content.
+            result.append(
+                Message(
+                    role=Role.ASSISTANT,
+                    content=None,
+                    tool_calls=message.tool_calls,
+                )
+            )
+        else:
+            result.append(message)
+    return result
 
 
 def create_list_of_message_json_dicts(
@@ -221,12 +284,18 @@ def create_list_of_message_json_dicts(
 ) -> list[dict[str, Any]]:
     """Returns a list of JSON dictionaries representing messages.
 
-    Loads image bytes and encodes them as base64.
+    Loads image bytes and encodes them as base64. Forwards ``tool_calls`` and
+    ``tool_call_id`` when set on the source message so tool-aware chat
+    templates can render multi-turn tool use; non-tool-aware templates
+    ignore the extra keys. Messages carrying tool metadata are never grouped
+    with adjacent same-role messages, so per-turn tool fields stay aligned.
 
     Args:
         messages: The input messages.
         group_adjacent_same_role_turns: Whether to pack adjacent messages
-            from the same role into a single element in output list.
+            from the same role into a single element in output list. Messages
+            with ``tool_calls`` or ``tool_call_id`` set are excluded from
+            grouping regardless of this flag.
 
     Returns:
         list[Dict[str, Any]]: The list of messages encoded as nested JSON dicts.
@@ -236,9 +305,11 @@ def create_list_of_message_json_dicts(
     idx = 0
     while idx < num_messages:
         end_idx = idx + 1
-        if group_adjacent_same_role_turns:
-            while end_idx < num_messages and (
-                messages[idx].role == messages[end_idx].role
+        if group_adjacent_same_role_turns and not _has_tool_metadata(messages[idx]):
+            while (
+                end_idx < num_messages
+                and messages[idx].role == messages[end_idx].role
+                and not _has_tool_metadata(messages[end_idx])
             ):
                 end_idx += 1
 
@@ -246,22 +317,112 @@ def create_list_of_message_json_dicts(
             "role": messages[idx].role.value,
         }
         group_size = end_idx - idx
-        if group_size == 1 and messages[idx].contains_single_text_content_item_only():
-            # Set "content" to a primitive string value, which is the common
-            # convention for text-only models.
-            item["content"] = messages[idx].text_content_items[0].content
+        if group_size == 1:
+            msg = messages[idx]
+            if msg.contains_single_text_content_item_only():
+                # Common case: text-only message; emit a primitive string.
+                item["content"] = msg.text_content_items[0].content
+            elif msg.content is None:
+                # Assistant message that only carries tool_calls; OpenAI wire
+                # format uses null content here.
+                item["content"] = None
+            else:
+                item["content"] = convert_message_to_json_content_list(msg)
+            if msg.tool_calls is not None:
+                # Pydantic ToolCall → OpenAI-format dict so downstream
+                # consumers (vLLM, chat templates) get plain JSON-serializable
+                # dicts. `exclude_none` keeps the wire format minimal and
+                # matches the user's original input shape.
+                item["tool_calls"] = [
+                    tc.model_dump(mode="json", exclude_none=True)
+                    for tc in msg.tool_calls
+                ]
+            if msg.tool_call_id is not None:
+                item["tool_call_id"] = msg.tool_call_id
         else:
-            # Set "content" to be a list of dictionaries for more complex cases.
+            # Multi-message group: pack content items into a single list.
             content_list = []
-            while idx < end_idx:
-                content_list.extend(convert_message_to_json_content_list(messages[idx]))
-                idx += 1
+            for j in range(idx, end_idx):
+                content_list.extend(convert_message_to_json_content_list(messages[j]))
             item["content"] = content_list
 
         idx = end_idx
         result.append(item)
 
     return result
+
+
+def create_chat_template_inputs(
+    conversation: Conversation,
+    *,
+    tool_arguments_format: Literal["mapping", "string"],
+    content_format: Literal["null", "empty"],
+) -> tuple[list[dict], list[dict] | None]:
+    """Returns ``(messages, tools)`` shaped for ``tokenizer.apply_chat_template``.
+
+    Adapts the Oumi ``Conversation`` wire format to the form HuggingFace chat
+    templates expect. This is one-directional — nothing parses rendered text
+    back into a ``Conversation``.
+
+    Args:
+        conversation: The source conversation.
+        tool_arguments_format: How ``function.arguments`` should appear in the output.
+            ``"mapping"`` decodes JSON strings to dicts (required by most
+            templates); ``"string"`` leaves them as JSON strings.
+        content_format: How ``content`` on assistant messages that carry
+            only tool_calls should appear. ``"null"`` keeps ``None``;
+            ``"empty"`` coerces to ``""``.
+    """
+    data = conversation.to_dict()
+    messages = data["messages"]
+
+    for msg_idx, msg_dict in enumerate(messages):
+        tool_calls = msg_dict.get("tool_calls")
+        if not tool_calls:
+            continue
+
+        for tool_call in tool_calls:
+            _restore_default_type(tool_call)
+            if tool_arguments_format != "mapping":
+                continue
+            function = tool_call["function"]
+            try:
+                function["arguments"] = FunctionCall.model_validate(
+                    function
+                ).get_arguments_dict()
+            except ValueError as e:
+                raise ValueError(f"Message {msg_idx}: {e}") from e
+
+        if content_format == "empty" and msg_dict.get("content") is None:
+            msg_dict["content"] = ""
+
+    tools = data.get("tools")
+    for tool in tools or []:
+        _restore_default_type(tool)
+
+    return messages, tools
+
+
+def _restore_default_type(entry: dict) -> None:
+    """Re-adds ``type: "function"`` when it was left at its default.
+
+    ``Conversation.to_dict()`` dumps with ``exclude_unset=True``, so a
+    ``ToolCall`` or ``ToolDefinition`` built in code -- rather than parsed from
+    OpenAI-format JSON, which always spells ``type`` out -- loses the key
+    entirely. Templates read it directly: DeepSeek-V3 renders ``tool['type']``
+    and raises ``UndefinedError`` without it, so a programmatically built tool
+    conversation cannot be rendered for that model at all.
+
+    Only entries that actually carry a ``function`` get the key, and only when
+    it is missing, so an explicit value passes through and an entry of some
+    future non-function tool type is not mislabelled as one.
+
+    Scoped to this adapter rather than fixed in ``to_dict()``: that output also
+    feeds the inference engines, JSONL serialization, synthesis and analysis,
+    and rendering is the only place the missing key breaks anything.
+    """
+    if "function" in entry:
+        entry.setdefault("type", "function")
 
 
 def remove_excessive_images(
@@ -306,15 +467,10 @@ def remove_excessive_images(
                 images_to_keep -= 1
             filtered_items.append(item)
         if len(filtered_items) == 1 and isinstance(filtered_items[0].content, str):
-            result.append(
-                Message(
-                    id=message.id, content=filtered_items[0].content, role=message.role
-                )
-            )
+            new_content: str | list[ContentItem] = filtered_items[0].content
         else:
-            result.append(
-                Message(id=message.id, content=filtered_items, role=message.role)
-            )
+            new_content = filtered_items
+        result.append(message.model_copy(update={"content": new_content}))
 
     return result
 
@@ -424,12 +580,9 @@ def truncate_text_in_content_items(
                 and isinstance(messages[msg_idx].content, str)
             ):
                 assert isinstance(items[0].content, str)
-                result[msg_idx] = Message(
-                    id=message.id, content=items[0].content, role=message.role
-                )
+                new_content: str | list[ContentItem] = items[0].content
             else:
-                result[msg_idx] = Message(
-                    id=message.id, content=items, role=message.role
-                )
+                new_content = items
+            result[msg_idx] = message.model_copy(update={"content": new_content})
 
     return result

@@ -12,6 +12,7 @@ from oumi.core.configs import (
     TrainingConfig,
 )
 from oumi.core.configs.params.evaluation_params import EvaluationTaskParams
+from oumi.exceptions import OumiConfigParsingError
 
 
 def test_config_serialization():
@@ -49,6 +50,23 @@ def test_config_loading_from_str():
     assert loaded_config.model.model_name == "my_test_model"
     assert len(loaded_config.data.train.datasets) == 1
     assert loaded_config.data.train.datasets[0].dataset_name == "my_test_dataset"
+
+
+@pytest.mark.parametrize("eval_steps", [20, 0.1])
+def test_config_loading_eval_steps_from_str(eval_steps):
+    loaded_config = TrainingConfig.from_str(
+        f"""
+        model:
+            model_name: test-model
+        training:
+            trainer_type: TRL_SFT
+            eval_strategy: steps
+            eval_steps: {eval_steps}
+        """
+    )
+
+    assert loaded_config.training.eval_steps == eval_steps
+    assert type(loaded_config.training.eval_steps) is type(eval_steps)
 
 
 def test_config_equality():
@@ -187,13 +205,14 @@ def test_config_from_yaml_and_arg_list_failure_nonexistent_index(tmp_path):
     config_path = tmp_path / "eval.yaml"
     config.to_yaml(config_path)
 
-    with pytest.raises(omegaconf.errors.ValidationError):
+    with pytest.raises(OumiConfigParsingError) as exc_info:
         EvaluationConfig.from_yaml_and_arg_list(
             config_path,
             [
                 "tasks[2].num_samples=1",  # index doesn't exist
             ],
         )
+    assert isinstance(exc_info.value.__cause__, omegaconf.errors.ValidationError)
 
 
 def test_config_from_yaml_and_arg_list_failure_empty_list(tmp_path):
@@ -202,10 +221,11 @@ def test_config_from_yaml_and_arg_list_failure_empty_list(tmp_path):
     config_path = tmp_path / "eval.yaml"
     config.to_yaml(config_path)
 
-    with pytest.raises(omegaconf.errors.ValidationError):
+    with pytest.raises(OumiConfigParsingError) as exc_info:
         EvaluationConfig.from_yaml_and_arg_list(
             config_path,
             [
                 "tasks[0].num_samples=1",  # index doesn't exist
             ],
         )
+    assert isinstance(exc_info.value.__cause__, omegaconf.errors.ValidationError)
